@@ -4,13 +4,17 @@ Official iOS SDK for TileDrive Cloud and self-hosted TileDrive installations. Ve
 
 Map rendering uses [MapLibre Native for iOS](https://github.com/maplibre/maplibre-native). This SDK does not include a proprietary renderer.
 
+The SDK is licensed under the MIT License. See [LICENSE](LICENSE).
+
 ## Install
 
-Swift Package Manager:
+Swift Package Manager, after the repository is public:
 
 ```swift
 .package(url: "https://github.com/AcuGIS/tiledrive-ios.git", from: "0.1.0")
 ```
+
+The GitHub repository is currently private. Consumers need access to `AcuGIS/tiledrive-ios` until it is published.
 
 ```swift
 .product(name: "TileDrive", package: "tiledrive-ios")
@@ -62,4 +66,4 @@ Unavailable optional services return HTTP 503. Geographic coverage is the datase
 
 Open `Example/` in Xcode on macOS, add this package, and run the TileDriveExample target. Set `TILEDRIVE_URL` and `TILEDRIVE_API_TOKEN` in the scheme environment when the installation requires a token.
 
-iOS build and runtime acceptance require macOS and Xcode.
+iOS build and runtime acceptance require macOS and Xcode. GitHub Actions runs that build on a macOS runner.

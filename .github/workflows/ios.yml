@@ -1,0 +1,82 @@
+name: iOS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+          xcrun simctl list devices available
+
+      - name: Choose an iPhone simulator
+        id: simulator
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, os
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          data = json.loads(raw)
+          chosen = None
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for device in devices:
+                  name = device.get("name") or ""
+                  if device.get("isAvailable") and name.startswith("iPhone"):
+                      chosen = device
+                      break
+              if chosen:
+                  break
+          if not chosen:
+              raise SystemExit("no available iPhone simulator")
+          print(chosen["name"], chosen["udid"])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"name={chosen['name']}\n")
+              handle.write(f"udid={chosen['udid']}\n")
+          PY
+
+      - name: Resolve Swift packages
+        run: xcodebuild -resolvePackageDependencies -scheme TileDrive -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}"
+
+      - name: Test TileDrive SDK
+        run: xcodebuild test -scheme TileDrive -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate example project
+        working-directory: Example
+        run: xcodegen generate
+
+      - name: Build example application
+        run: xcodebuild -project Example/TileDriveExample.xcodeproj -scheme TileDriveExample -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -sdk iphonesimulator -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+
+      - name: Launch example on the simulator
+        run: |
+          xcrun simctl boot "${{ steps.simulator.outputs.udid }}" || true
+          xcrun simctl bootstatus "${{ steps.simulator.outputs.udid }}" -b
+          APP=$(find DerivedData/Build/Products -name 'TileDriveExample.app' -type d | head -n 1)
+          test -n "$APP"
+          xcrun simctl install "${{ steps.simulator.outputs.udid }}" "$APP"
+          xcrun simctl launch "${{ steps.simulator.outputs.udid }}" com.tiledrive.example
+          sleep 8
+          mkdir -p ci-artifacts
+          xcrun simctl io "${{ steps.simulator.outputs.udid }}" screenshot ci-artifacts/example-launch.png
+
+      - name: Upload simulator screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-example-screenshot
+          path: ci-artifacts/example-launch.png
+          if-no-files-found: ignore
