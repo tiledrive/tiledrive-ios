@@ -11,7 +11,7 @@ The SDK is licensed under the MIT License. See [LICENSE](LICENSE).
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/AcuGIS/tiledrive-ios.git", from: "0.1.0")
+.package(url: "https://github.com/tiledrive/tiledrive-ios.git", from: "0.1.0")
 ```
 
 ```swift
