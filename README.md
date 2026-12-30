@@ -39,26 +39,46 @@ The token needs `services:read` for Location APIs. Restrict tokens used in a mob
 
 - The client sends the token only to the origin (scheme, host, and port) of `url`. Other hosts, including a `basemapUrl` on a different origin, do not receive it.
 - A redirect to another origin drops the token for the rest of that request.
-- Printing a configuration or client hides the token, and error messages from the client have it removed.
-- TileDrive Cloud copies the token into URLs inside styles and API responses. The SDK removes it there and authenticates those URLs when they are requested through the SDK.
+- Printing a configuration or client hides the token. Error messages and SDK log output have API tokens and signed delivery tokens removed.
+- If a server embeds the API token itself in a URL, the SDK removes it and authenticates that URL when it is requested through the SDK.
 - The same rules apply to a custom `URLSession`. Do not put an `Authorization` header in its `httpAdditionalHeaders`.
+
+### Signed delivery URLs
+
+TileDrive Cloud signs the tile URLs inside styles and TileJSON with a `delivery` parameter that expires after 12 hours. The SDK renews these URLs automatically:
+
+- A URL is renewed shortly before it expires, and once more when the server rejects it with HTTP 401.
+- Concurrent requests share one renewal. When the app returns to the foreground, URLs that expired in the background are renewed.
+- Renewal changes only outgoing requests. The style, camera, and overlays stay in place.
+- The replacement always covers the same account and map or tileset. Usage on a public map stays attributed to the map's owner, and public maps renew without an API token.
+- When renewal fails, `onError` is called and the SDK waits before trying again.
+- MapLibre receives an opaque placeholder, so signed tokens stay out of its logs and cache.
+
+API responses still contain signed URLs. Request them through the SDK, and wrap them with `authenticatedURL(_:)` for sources you add yourself.
 
 ## Map
 
 ```swift
 let map = TileDriveMapView(client: client)
 map.onError = { error in print(error.localizedDescription) }
+map.onTileError = { error in print(error.status ?? 0, error.url) }
 map.loadBasemap(archive: "planet", style: "light")
 map.moveCamera(latitude: 49.6116, longitude: 6.1319, zoom: 12)
 ```
 
 `planet` is the archive on TileDrive Cloud. Use your own archive name on a self-hosted installation.
 
-`loadPublishedMap(id:)` loads `/maps/{id}/style.json`. `loadTileset(id:)` loads the tileset Style JSON. Layer visibility and 3D buildings helpers call MapLibre Native. `moveCamera` applies position, zoom, bearing, and pitch together and waits for layout when the view has no size yet.
+`loadPublishedMap(id:)` loads `/maps/{id}/style.json` and moves to the camera saved with the map. Public maps load without an API token. To keep the current camera, call `loadPublishedMap(id:applySavedCamera: false)`.
+
+`loadTileset(id:)` loads the tileset Style JSON. `setLayerVisible(_:visible:)` calls MapLibre Native. `enable3DBuildings()` finds the building source and source layer in the current style, including those of published maps. Pass `sourceIdentifier` and `sourceLayer` to choose them yourself.
+
+`moveCamera` applies position, zoom, bearing, and pitch together and waits for layout when the view has no size yet.
+
+`onError` reports styles that fail to load, failed renewals, and failed tileset or relief requests. `onTileError` reports tiles and tile sources on the TileDrive origin that fail to load, with their HTTP status and tile coordinates. Tiles that return HTTP 404 are treated as empty and are not reported. Both callbacks run on the main thread.
 
 ### Credentials per map
 
-Each `TileDriveMapView` authenticates only its own requests. Load styles with the methods above or with `loadStyle(url:)` and `loadStyle(json:)`, because assigning `styleURL` directly bypasses authentication. Read the requested URL from `loadedStyleURL`. For sources you add yourself, wrap the URL with `authenticatedURL(_:)`. An authenticated map view takes over the shared `MLNNetworkConfiguration` delegate.
+Each `TileDriveMapView` authenticates only its own requests. Load styles with the methods above or with `loadStyle(url:)` and `loadStyle(json:)`, because assigning `styleURL` directly bypasses authentication and renewal. Read the requested URL from `loadedStyleURL`. For sources you add yourself, wrap the URL with `authenticatedURL(_:)`. A map view takes over the shared `MLNNetworkConfiguration` delegate.
 
 ### Tilesets
 
@@ -71,14 +91,27 @@ map.addVectorTileset(identifier: "roads", tilesetId: "13", sourceLayer: "roads")
     [MLNLineStyleLayer(identifier: "roads-line", source: source)]
 }
 
+map.addRasterTileset(identifier: "imagery", tilesetId: "80") { result in
+    // .success(layerIdentifier) or .failure(error)
+}
+
 map.removeTileset(identifier: "roads")
 ```
 
-The default form draws polygons, lines, and points. Calling it again with the same identifier replaces the tileset.
+The default vector form draws polygons, lines, and points. `addRasterTileset` adds a GeoTIFF, raster PMTiles, or Community raster tileset with the tile URLs, tile size, zoom limits, bounds, and attribution that TileDrive advertises. `addRasterTiles(identifier:tileURL:)` adds 256-pixel tiles from a URL template. Calling any of them again with the same identifier replaces the tileset.
 
 ### Shaded relief
 
-`enableTerrain` adds flat shaded relief (hillshade) from an elevation dataset. The SDK reads the dataset's encoding, zoom range, bounds, and attribution. Terrarium is the preferred encoding, and Mapbox is also supported.
+The relief methods add flat shaded relief (hillshade). Terrarium is the preferred encoding, and Mapbox is also supported.
+
+```swift
+map.enableTerrain(tilesetId: "76") // A terrain tileset, such as a Community Terrain RGB tileset.
+map.enableStyleTerrain()           // Terrain described by the current style.
+```
+
+Both apply the advertised encoding, tile size, zoom limits, bounds, and attribution, and accept `exaggeration` and a completion handler. `enableStyleTerrain` reads the `tiledrive:terrain` metadata and `raster-dem` sources of the style.
+
+`enableTerrain(dataset:)` uses a Basemap Server elevation dataset and reads its encoding, tile size, zoom range, bounds, and attribution. A numeric dataset ID that Basemap Server does not know is tried as a terrain tileset.
 
 ```swift
 let datasets = try await client.location.listElevationDatasets()

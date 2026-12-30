@@ -12,8 +12,8 @@ public enum TerrainEncoding: String, CaseIterable, Sendable {
     /// Returns the encoding named `value`, or `nil` when it is not recognized.
     public static func parse(_ value: String?) -> TerrainEncoding? {
         switch value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "terrarium": return .terrarium
-        case "mapbox", "terrain-rgb", "mapbox-rgb": return .mapbox
+        case "terrarium", "mapzen", "mapzen-terrarium": return .terrarium
+        case "mapbox", "terrain-rgb", "mapbox-rgb", "mapbox-terrain-rgb", "terrainrgb": return .mapbox
         default: return nil
         }
     }
@@ -97,6 +97,29 @@ enum JSONValue {
         guard let number = number(value), number >= 0, number <= 30 else { return nil }
         return min(Int(number.rounded(.down)), 22)
     }
+
+    static func tileSize(_ json: [String: Any]?) -> Int? {
+        for key in ["tileSize", "tile_size", "tilesize"] {
+            if let size = number(json?[key]), size >= 64, size <= 4096 { return Int(size) }
+        }
+        return nil
+    }
+
+    static func strings(_ value: Any?) -> [String] { (value as? [Any] ?? []).compactMap(text) }
+
+    static func object(_ value: Any?) -> [String: Any]? { value as? [String: Any] }
+
+    static func numbers(_ value: Any?, count: Int) -> [Double]? {
+        guard let values = value as? [Any], values.count >= count else { return nil }
+        let numbers = values.prefix(count).compactMap(number)
+        return numbers.count == count ? numbers : nil
+    }
+
+    /// Bounds clamped to the valid range.
+    static func clampedBounds(_ value: Any?) -> GeoBounds? {
+        guard (value as? [Any])?.count == 4, let b = numbers(value, count: 4) else { return nil }
+        return GeoBounds(west: max(b[0], -180), south: max(b[1], -90), east: min(b[2], 180), north: min(b[3], 90))
+    }
 }
 
 /// Validated tile source metadata from a TileJSON document.
@@ -129,8 +152,27 @@ struct TerrainSource: Equatable {
     let dataset: String
     let encoding: TerrainEncoding
     let tileSet: TileSetInfo
+    let size: Int
 
     var tileURL: String { tileSet.tiles[0] }
+
+    init(dataset: String, encoding: TerrainEncoding, tileSet: TileSetInfo, size: Int) {
+        self.dataset = dataset
+        self.encoding = encoding
+        self.tileSet = tileSet
+        self.size = size
+    }
+
+    /// True when both describe the same tiles, ignoring a renewed delivery token.
+    func same(as other: TerrainSource?) -> Bool {
+        guard let other else { return false }
+        func unsigned(_ source: TerrainSource) -> TerrainSource {
+            var tiles = source.tileSet
+            tiles.tiles = tiles.tiles.map(DeliveryToken.unsigned)
+            return TerrainSource(dataset: source.dataset, encoding: source.encoding, tileSet: tiles, size: source.size)
+        }
+        return unsigned(self) == unsigned(other)
+    }
 
     static func tileJSONPath(_ dataset: String) throws -> String {
         "/elevation/\(try URLText.segment(dataset))/terrain.json"
@@ -167,6 +209,7 @@ struct TerrainSource: Equatable {
         self.dataset = dataset
         self.encoding = encoding
         self.tileSet = tileSet
+        self.size = JSONValue.tileSize(tileJSON) ?? Self.tileSize
     }
 
     static func load(client: TileDriveClient, dataset: String, requested: TerrainEncoding?) async throws -> TerrainSource {

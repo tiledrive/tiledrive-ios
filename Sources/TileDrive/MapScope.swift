@@ -15,9 +15,21 @@ final class MapScope: @unchecked Sendable {
     let transport: Transport
     private let scheme: String
     private let authority: String
+    private let anonymous: Bool
 
-    init?(transport: Transport, origin: URL) {
-        guard transport.auth.isEnabled, let parts = URLParts(origin.absoluteString) else { return nil }
+    private let lock = NSLock()
+    private var handles: [String: String] = [:]
+    private var hidden: [String: String] = [:]
+    private var failureHandler: (@Sendable (MapFailure) -> Void)?
+    private var styleHandler: (@Sendable (URL, Data) -> Void)?
+
+    /// `allowAnonymous` creates a scope for a client without a token, so that
+    /// public maps can renew their delivery tokens and report failures.
+    init?(transport: Transport, origin: URL, allowAnonymous: Bool = false) {
+        let anonymous = !transport.auth.isEnabled
+        guard !anonymous || (allowAnonymous && transport.auth.trusted != nil && transport.renewal != nil),
+              let parts = URLParts(origin.absoluteString) else { return nil }
+        self.anonymous = anonymous
         id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         aliasHost = id + Self.domain
         scheme = parts.scheme
@@ -31,6 +43,51 @@ final class MapScope: @unchecked Sendable {
     /// Stops serving requests for this scope.
     func invalidate() { MapScopeRegistry.shared.remove(aliasHost) }
 
+    private func serves(_ url: URL?) -> Bool {
+        anonymous ? transport.auth.isTrusted(url) : transport.auth.authorizes(url)
+    }
+
+    /// Receives failed requests and style documents, with their real URLs.
+    func observe(failure: @escaping @Sendable (MapFailure) -> Void, style: @escaping @Sendable (URL, Data) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        failureHandler = failure
+        styleHandler = style
+    }
+
+    func trusts(_ reply: Transport.Reply) -> Bool { anonymous ? reply.onOrigin : reply.trusted }
+
+    func failed(_ failure: MapFailure) {
+        lock.lock()
+        let handler = failureHandler
+        lock.unlock()
+        handler?(failure)
+    }
+
+    /// MapLibre sees an opaque handle in place of each signed delivery token.
+    private func hide(_ rest: String) -> String {
+        DeliveryToken.rewriting(rest) { value in
+            guard let token = DeliveryToken(value) else { return nil }
+            lock.lock(); defer { lock.unlock() }
+            if let handle = handles[token.identity] {
+                if let known = hidden[handle].flatMap({ DeliveryToken($0) }), token.expires > known.expires {
+                    hidden[handle] = value
+                }
+                return handle
+            }
+            let handle = "tiledrive\(handles.count + 1)"
+            handles[token.identity] = handle
+            hidden[handle] = value
+            return handle
+        }
+    }
+
+    private func reveal(_ rest: String) -> String {
+        DeliveryToken.rewriting(rest) { value in
+            lock.lock(); defer { lock.unlock() }
+            return hidden[value]
+        }
+    }
+
     /// Replaces the trusted origin in a URL or URL template with this scope's alias.
     /// The token is removed from the query. URLs on any other origin are returned unchanged.
     func scoped(_ text: String) -> String {
@@ -39,9 +96,9 @@ final class MapScope: @unchecked Sendable {
             return prefix + scoped(String(text.dropFirst(prefix.count)))
         }
         guard let parts = URLParts(text), !parts.hasUserInfo,
-              transport.auth.authorizes(URL(string: "\(parts.scheme)://\(parts.authority)/")) else { return text }
+              serves(URL(string: "\(parts.scheme)://\(parts.authority)/")) else { return text }
         let rest = transport.auth.embedded?.strip(parts.rest) ?? parts.rest
-        return "\(scheme)://\(aliasHost)\(rest)"
+        return "\(scheme)://\(aliasHost)\(hide(rest))"
     }
 
     func scoped(_ url: URL) -> URL { URL(string: scoped(url.absoluteString)) ?? url }
@@ -49,8 +106,8 @@ final class MapScope: @unchecked Sendable {
     /// The real URL behind an alias URL of this scope.
     func resolved(_ url: URL) -> URL? {
         guard let parts = URLParts(url.absoluteString), parts.authority.lowercased() == aliasHost,
-              let real = URL(string: "\(scheme)://\(authority)\(parts.rest)"),
-              transport.auth.authorizes(real) else { return nil }
+              let real = URL(string: "\(scheme)://\(authority)\(reveal(parts.rest))"),
+              serves(real) else { return nil }
         return real
     }
 
@@ -84,12 +141,18 @@ final class MapScope: @unchecked Sendable {
     }
 
     /// Scopes tile URLs in a TileJSON or style document fetched through this scope.
-    func scopedDocument(_ data: Data) -> Data {
+    func scopedDocument(_ data: Data, from url: URL? = nil) -> Data {
         guard data.first(where: { $0 > 0x20 }) == UInt8(ascii: "{"),
               var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return data }
         if let tiles = object["tiles"] as? [String] {
             object["tiles"] = scopedList(tiles)
         } else if object["sources"] is [String: Any], object["layers"] is [Any] {
+            if let url {
+                lock.lock()
+                let handler = styleHandler
+                lock.unlock()
+                handler?(url, data)
+            }
             object = scopedStyle(object)
         } else {
             return data
@@ -192,11 +255,15 @@ final class ScopedMapProtocol: URLProtocol, @unchecked Sendable {
         let forwarded = outgoing
         let task = Task { [weak self] in
             do {
-                let (data, response, trusted) = try await scope.transport.exchange(forwarded)
-                var body = data
+                let result = try await scope.transport.reply(to: forwarded)
+                let response = result.response
+                var body = result.data
+                if response.statusCode >= 400, !Task.isCancelled {
+                    scope.failed(MapFailure(request: real, status: response.statusCode, reason: nil))
+                }
                 // After a cross-origin redirect the document is not treated as trusted.
-                if response.statusCode == 200, trusted {
-                    body = scope.scopedDocument(data)
+                if response.statusCode == 200, scope.trusts(result) {
+                    body = scope.scopedDocument(body, from: real)
                 }
                 guard let reply = Self.reply(for: alias, from: response, length: body.count) else {
                     throw URLError(.badServerResponse)
@@ -207,6 +274,10 @@ final class ScopedMapProtocol: URLProtocol, @unchecked Sendable {
                     client.urlProtocolDidFinishLoading(loader)
                 }
             } catch {
+                if !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                    let reason = (error as? URLError).map { "network error \($0.code.rawValue)" }
+                    scope.failed(MapFailure(request: real, status: nil, reason: reason))
+                }
                 self?.finish { client, loader in client.urlProtocol(loader, didFailWithError: error) }
             }
         }

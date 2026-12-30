@@ -7,6 +7,9 @@ import UIKit
 ///
 /// Each map view keeps its own credentials. The token of `client` is sent only
 /// for resources that this view loads from the origin of `client.config.url`.
+///
+/// Signed delivery URLs are renewed automatically while the map is in use.
+/// Renewal changes only outgoing requests, so the camera and overlays stay in place.
 public final class TileDriveMapView: MLNMapView {
     public static let terrainSourceIdentifier = "tiledrive-terrain"
     public static let terrainLayerIdentifier = "tiledrive-hillshade"
@@ -17,23 +20,36 @@ public final class TileDriveMapView: MLNMapView {
 
     public let client: TileDriveClient
 
-    /// Called on the main thread when a style, tileset, or shaded relief request fails.
+    /// Called on the main thread when a style, tileset, or shaded relief request
+    /// fails, or when signed delivery URLs cannot be renewed. The `status` of a
+    /// ``TileDriveError`` holds the HTTP status when one is known.
     public var onError: ((Error) -> Void)?
+
+    /// Called on the main thread when a tile or a tile source description on the
+    /// TileDrive origin fails to load. HTTP 404 is not reported, because MapLibre
+    /// draws a missing tile as empty.
+    public var onTileError: ((TileLoadError) -> Void)?
 
     /// The style URL most recently requested through this view.
     public private(set) var loadedStyleURL: URL?
 
     let scope: MapScope?
+    private let events = MapEvents()
     private var terrainTask: Task<Void, Never>?
     private var terrain: TerrainSource?
     private var tilesetLayers: [String: [String]] = [:]
+    private var overlayTasks: [String: Task<Void, Never>] = [:]
     private var pendingCamera: CameraTarget?
+    private var styleDocument: [String: Any]?
+    private var applySavedCamera = false
+    private var styleFailureReported = false
 
     public init(client: TileDriveClient, frame: CGRect = .zero) {
         self.client = client
-        scope = MapScope(transport: client.transport, origin: client.config.origin)
+        scope = MapScope(transport: client.transport, origin: client.config.origin, allowAnonymous: true)
         if scope != nil { MapNetwork.install() }
         super.init(frame: frame, styleJSON: Self.emptyStyle)
+        observeEvents()
         showsUserLocation = false
         showsAttributionButton = true
         showsLogoView = true
@@ -49,7 +65,61 @@ public final class TileDriveMapView: MLNMapView {
 
     deinit {
         terrainTask?.cancel()
+        for task in overlayTasks.values { task.cancel() }
+        events.stop()
         scope?.invalidate()
+    }
+
+    private func observeEvents() {
+        let events = self.events
+        scope?.observe(
+            failure: { [weak self] failure in
+                DispatchQueue.main.async { self?.failed(failure) }
+            },
+            style: { [weak self] url, data in
+                events.store(data, for: url)
+                DispatchQueue.main.async { self?.styleArrived() }
+            })
+        if let renewal = client.transport.renewal {
+            events.renewal = renewal
+            events.listener = renewal.addListener { [weak self] error in
+                DispatchQueue.main.async { self?.report(error) }
+            }
+            // Tokens may have expired while the app was in the background.
+            events.foreground = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil
+            ) { _ in
+                guard renewal.hasGrants else { return }
+                Task { await renewal.refreshDue() }
+            }
+        }
+        // Applies the saved camera before the delegate hears that the style loaded.
+        events.style = observe(\.style, options: [.new]) { [weak self] _, _ in
+            guard Thread.isMainThread else { return }
+            self?.styleArrived()
+        }
+    }
+
+    private func styleArrived() {
+        guard let data = events.take() else { return }
+        styleDocument = try? TileDriveClient.decodeJSON(data)
+        styleFailureReported = false
+        if applySavedCamera, let saved = StyleInfo.camera(styleDocument) {
+            applySavedCamera = false
+            moveCamera(latitude: saved.latitude, longitude: saved.longitude, zoom: saved.zoom,
+                       bearing: saved.bearing, pitch: saved.pitch, animated: false)
+        }
+    }
+
+    private func failed(_ failure: MapFailure) {
+        if events.expects(failure.request) {
+            // MapLibre retries server and network errors. Report the first failure only.
+            guard !styleFailureReported else { return }
+            styleFailureReported = true
+            report(failure.styleError)
+            return
+        }
+        if let onTileError, let error = failure.tileError { onTileError(error) }
     }
 
     // MARK: Styles
@@ -58,8 +128,15 @@ public final class TileDriveMapView: MLNMapView {
         loadStyle(url: client.styleURL(archive: archive, style: style))
     }
 
+    /// Loads a published map and moves to the camera saved with it.
     public func loadPublishedMap(id: String) {
-        loadStyle(url: client.publishedMapStyleURL(id: id))
+        loadPublishedMap(id: id, applySavedCamera: true)
+    }
+
+    /// Loads a published map. Pass `false` for `applySavedCamera` to keep the
+    /// current camera. Public maps load without an API token.
+    public func loadPublishedMap(id: String, applySavedCamera: Bool) {
+        open(client.publishedMapStyleURL(id: id), applySavedCamera: applySavedCamera)
     }
 
     public func loadTileset(id: String) {
@@ -69,15 +146,22 @@ public final class TileDriveMapView: MLNMapView {
     /// Loads a style document. Use this instead of assigning `styleURL`, so that
     /// resources on the TileDrive origin are authenticated.
     public func loadStyle(url: URL) {
+        open(url, applySavedCamera: false)
+    }
+
+    private func open(_ url: URL, applySavedCamera: Bool) {
         guard url != URLText.invalid, Origin(url) != nil else {
             report(TileDriveError("Invalid style URL", kind: .invalidRequest))
             return
         }
         resetStyleState()
         loadedStyleURL = client.transport.auth.withoutToken(url)
+        self.applySavedCamera = applySavedCamera
         if let scope {
             MapNetwork.install()
-            styleURL = scope.scoped(url)
+            let alias = scope.scoped(url)
+            events.expect(scope.resolved(alias))
+            styleURL = alias
         } else {
             styleURL = url
         }
@@ -90,14 +174,16 @@ public final class TileDriveMapView: MLNMapView {
             let text = try Self.serialize(scope?.scopedStyle(document) ?? document)
             resetStyleState()
             loadedStyleURL = nil
+            styleDocument = document
             styleJSON = text
         } catch {
             report(error)
         }
     }
 
-    /// Returns a URL or tile template that authenticates with this view's token.
-    /// Use it for sources you add to `style` yourself. URLs on other origins are unchanged.
+    /// Returns a URL or tile template that authenticates with this view's token
+    /// and keeps signed delivery URLs renewed. Use it for sources you add to
+    /// `style` yourself. URLs on other origins are unchanged.
     public func authenticatedURL(_ url: String) -> String {
         scope?.scoped(url) ?? url
     }
@@ -115,6 +201,12 @@ public final class TileDriveMapView: MLNMapView {
         terrainTask = nil
         terrain = nil
         tilesetLayers = [:]
+        for task in overlayTasks.values { task.cancel() }
+        overlayTasks = [:]
+        styleDocument = nil
+        applySavedCamera = false
+        styleFailureReported = false
+        events.expect(nil)
     }
 
     /// The loaded style, ignoring the placeholder shown before the first style arrives.
@@ -186,6 +278,58 @@ public final class TileDriveMapView: MLNMapView {
         install(source, layers: [layer], in: style)
     }
 
+    /// Adds a raster overlay for the tileset `tilesetId`.
+    ///
+    /// The overlay uses the tile URLs, tile size, zoom limits, bounds, and
+    /// attribution that TileDrive advertises. GeoTIFF, raster PMTiles, and
+    /// Community tilesets are supported. Community tilesets need an API token.
+    /// Calling again with the same identifier replaces the overlay.
+    ///
+    /// - Parameter completion: Called on the main thread with the identifier of
+    ///   the added layer. Without it, failures go to `onError`.
+    public func addRasterTileset(
+        identifier: String,
+        tilesetId: String,
+        completion: ((Result<String, Error>) -> Void)? = nil
+    ) {
+        let finish: (Result<String, Error>) -> Void = { [weak self] result in
+            if let completion {
+                completion(result)
+            } else if case .failure(let error) = result {
+                self?.report(error)
+            }
+        }
+        guard let style = readyStyle else { return finish(.failure(Self.missingStyle)) }
+        overlayTasks[identifier]?.cancel()
+        let resolver = TilesetResolver(client: client)
+        overlayTasks[identifier] = Task { @MainActor [weak self] in
+            let result: Result<TilesetSource, Error>
+            do {
+                result = .success(try await resolver.raster(tilesetId))
+            } catch {
+                result = .failure(TileDriveError.sanitized(error))
+            }
+            guard !Task.isCancelled, let self, let current = self.readyStyle, current === style else { return }
+            self.overlayTasks[identifier] = nil
+            switch result {
+            case .success(let found):
+                if let conflict = self.clearConflict(identifier, in: current) { return finish(.failure(conflict)) }
+                let layerID = "\(identifier)-raster"
+                guard current.layer(withIdentifier: layerID) == nil else {
+                    return finish(.failure(TileDriveError("Layer \(layerID) already exists", kind: .invalidState)))
+                }
+                let source = MLNRasterTileSource(
+                    identifier: identifier,
+                    tileURLTemplates: found.tileSet.tiles.map(self.authenticatedURL),
+                    options: Self.options(for: found.tileSet, tileSize: found.tileSize))
+                self.install(source, layers: [MLNRasterStyleLayer(identifier: layerID, source: source)], in: current)
+                finish(.success(layerID))
+            case .failure(let error):
+                finish(.failure(error))
+            }
+        }
+    }
+
     /// Adds a vector tileset and draws its polygons, lines, and points.
     /// Calling again with the same identifier replaces the tileset.
     public func addVectorTileset(identifier: String, tilesetId: String, sourceLayer: String) {
@@ -227,8 +371,9 @@ public final class TileDriveMapView: MLNMapView {
         install(source, layers: layers, in: style)
     }
 
-    /// Removes a tileset added with `addVectorTileset` or `addRasterTiles`.
+    /// Removes a tileset added with `addVectorTileset`, `addRasterTileset`, or `addRasterTiles`.
     public func removeTileset(identifier: String) {
+        overlayTasks.removeValue(forKey: identifier)?.cancel()
         guard let style = readyStyle, tilesetLayers[identifier] != nil else { return }
         _ = clearTileset(identifier, in: style)
     }
@@ -252,13 +397,20 @@ public final class TileDriveMapView: MLNMapView {
     }
 
     private func clearTileset(_ identifier: String, in style: MLNStyle) -> Bool {
+        overlayTasks.removeValue(forKey: identifier)?.cancel()
+        guard let conflict = clearConflict(identifier, in: style) else { return true }
+        report(conflict)
+        return false
+    }
+
+    /// Removes an earlier tileset with this identifier. Returns why that was not possible.
+    private func clearConflict(_ identifier: String, in style: MLNStyle) -> Error? {
         guard let source = style.source(withIdentifier: identifier) else {
             tilesetLayers[identifier] = nil
-            return true
+            return nil
         }
         guard let layers = tilesetLayers[identifier] else {
-            report(TileDriveError("Source \(identifier) already exists", kind: .invalidState))
-            return false
+            return TileDriveError("Source \(identifier) already exists", kind: .invalidState)
         }
         for id in layers {
             if let layer = style.layer(withIdentifier: id) { style.removeLayer(layer) }
@@ -266,19 +418,31 @@ public final class TileDriveMapView: MLNMapView {
         do {
             try style.removeSource(source)
         } catch {
-            report(error)
-            return false
+            return error
         }
         tilesetLayers[identifier] = nil
-        return true
+        return nil
     }
 
-    /// Adds a fill-extrusion layer when the current style already has a building source.
+    /// Adds a fill-extrusion layer for buildings.
+    ///
+    /// With the default arguments, the source and source layer are found from the
+    /// building layers of the current style. A different `sourceIdentifier` is
+    /// used as given. Nothing happens when the style has no building data.
     public func enable3DBuildings(sourceIdentifier: String = "protomaps", sourceLayer: String = "buildings") {
-        guard let style = readyStyle, let source = style.source(withIdentifier: sourceIdentifier) else { return }
-        if style.layer(withIdentifier: Self.buildingsLayerIdentifier) != nil { return }
+        guard let style = readyStyle, style.layer(withIdentifier: Self.buildingsLayerIdentifier) == nil else { return }
+        let layers = style.layers.compactMap { layer -> LayerRef? in
+            guard let vector = layer as? MLNVectorStyleLayer, let source = vector.sourceIdentifier,
+                  let name = vector.sourceLayerIdentifier else { return nil }
+            let area = vector is MLNFillStyleLayer || vector is MLNFillExtrusionStyleLayer
+            guard area || vector is MLNLineStyleLayer else { return nil }
+            return LayerRef(source: source, sourceLayer: name, area: area)
+        }
+        guard let found = StyleInfo.buildings(layers, source: sourceIdentifier, sourceLayer: sourceLayer,
+                                              hasSource: { style.source(withIdentifier: $0) != nil }),
+              let source = style.source(withIdentifier: found.source) else { return }
         let layer = MLNFillExtrusionStyleLayer(identifier: Self.buildingsLayerIdentifier, source: source)
-        layer.sourceLayerIdentifier = sourceLayer
+        layer.sourceLayerIdentifier = found.sourceLayer
         layer.fillExtrusionColor = NSExpression(forConstantValue: UIColor(white: 0.82, alpha: 1))
         layer.fillExtrusionHeight = NSExpression(forConstantValue: 12)
         layer.fillExtrusionOpacity = NSExpression(forConstantValue: 0.85)
@@ -293,15 +457,15 @@ public final class TileDriveMapView: MLNMapView {
     /// Adds shaded relief (hillshade) from a TileDrive elevation dataset.
     /// Failures go to `onError`.
     public func enableTerrain(dataset: String) {
-        startTerrain(dataset: dataset, exaggeration: TerrainSource.defaultExaggeration, encoding: nil) { [weak self] result in
-            if case .failure(let error) = result { self?.report(error) }
-        }
+        enableTerrain(dataset: dataset, exaggeration: TerrainSource.defaultExaggeration, encoding: nil, completion: nil)
     }
 
     /// Adds shaded relief (hillshade) from a TileDrive elevation dataset.
     ///
     /// The relief is drawn flat on the map and the camera does not move. The
-    /// dataset's encoding, zoom range, bounds, and attribution are applied.
+    /// dataset's encoding, tile size, zoom range, bounds, and attribution are applied.
+    /// When `dataset` is a number and no elevation dataset has that name, the
+    /// terrain tileset with that ID is used.
     ///
     /// - Parameters:
     ///   - exaggeration: Hillshade strength from 0 to 1. Other values are clamped.
@@ -313,16 +477,48 @@ public final class TileDriveMapView: MLNMapView {
         encoding: TerrainEncoding?,
         completion: ((Result<TerrainEncoding, Error>) -> Void)? = nil
     ) {
-        startTerrain(dataset: dataset, exaggeration: exaggeration, encoding: encoding) { [weak self] result in
-            if let completion {
-                completion(result)
-            } else if case .failure(let error) = result {
-                self?.report(error)
-            }
+        let client = self.client
+        startTerrain(exaggeration: exaggeration, completion: completion) {
+            try await TerrainLoader.dataset(client: client, dataset: dataset, requested: encoding)
         }
     }
 
-    /// Removes the shaded relief added by `enableTerrain` and cancels a pending request.
+    /// Adds shaded relief (hillshade) from a terrain tileset, such as a Community
+    /// Terrain RGB tileset. The advertised encoding, tile size, zoom limits,
+    /// bounds, and attribution are applied.
+    ///
+    /// - Parameters:
+    ///   - exaggeration: Hillshade strength from 0 to 1. Other values are clamped.
+    ///   - encoding: Used only when the tileset declares no encoding.
+    ///   - completion: Called on the main thread. Without it, failures go to `onError`.
+    public func enableTerrain(
+        tilesetId: String,
+        exaggeration: Double = 0.5,
+        encoding: TerrainEncoding? = nil,
+        completion: ((Result<TerrainEncoding, Error>) -> Void)? = nil
+    ) {
+        let resolver = TilesetResolver(client: client)
+        startTerrain(exaggeration: exaggeration, completion: completion) {
+            try await resolver.terrain(tilesetId, requested: encoding)
+        }
+    }
+
+    /// Adds shaded relief (hillshade) from the terrain that the current style
+    /// describes in its `tiledrive:terrain` metadata or its `raster-dem` sources.
+    /// The described encoding, tile size, zoom limits, bounds, and attribution are applied.
+    public func enableStyleTerrain(
+        exaggeration: Double = 0.5,
+        completion: ((Result<TerrainEncoding, Error>) -> Void)? = nil
+    ) {
+        styleArrived()
+        let client = self.client
+        let document = StyleDocument(value: styleDocument)
+        startTerrain(exaggeration: exaggeration, completion: completion) {
+            try await TerrainLoader.style(client: client, style: document.value)
+        }
+    }
+
+    /// Removes the shaded relief added by `enableTerrain` or `enableStyleTerrain` and cancels a pending request.
     public func disableTerrain() {
         terrainTask?.cancel()
         terrainTask = nil
@@ -333,21 +529,26 @@ public final class TileDriveMapView: MLNMapView {
     }
 
     private func startTerrain(
-        dataset: String,
         exaggeration: Double,
-        encoding: TerrainEncoding?,
-        completion: @escaping (Result<TerrainEncoding, Error>) -> Void
+        completion handler: ((Result<TerrainEncoding, Error>) -> Void)?,
+        load: @escaping @Sendable () async throws -> TerrainSource
     ) {
+        let completion: (Result<TerrainEncoding, Error>) -> Void = { [weak self] result in
+            if let handler {
+                handler(result)
+            } else if case .failure(let error) = result {
+                self?.report(error)
+            }
+        }
         guard let style = readyStyle else { return completion(.failure(Self.missingStyle)) }
         terrainTask?.cancel()
-        let client = self.client
         let strength = TerrainSource.exaggeration(exaggeration)
         terrainTask = Task { @MainActor [weak self] in
             let result: Result<TerrainSource, Error>
             do {
-                result = .success(try await TerrainSource.load(client: client, dataset: dataset, requested: encoding))
+                result = .success(try await load())
             } catch {
-                result = .failure(error)
+                result = .failure(TileDriveError.sanitized(error))
             }
             guard !Task.isCancelled, let self, let current = self.readyStyle, current === style else { return }
             self.terrainTask = nil
@@ -367,7 +568,7 @@ public final class TileDriveMapView: MLNMapView {
 
     private func applyTerrain(_ source: TerrainSource, exaggeration: Double, to style: MLNStyle) throws {
         let strength = NSExpression(forConstantValue: exaggeration)
-        if terrain == source, style.source(withIdentifier: Self.terrainSourceIdentifier) != nil,
+        if source.same(as: terrain), style.source(withIdentifier: Self.terrainSourceIdentifier) != nil,
            let existing = style.layer(withIdentifier: Self.terrainLayerIdentifier) as? MLNHillshadeStyleLayer {
             existing.hillshadeExaggeration = strength
             return
@@ -376,7 +577,7 @@ public final class TileDriveMapView: MLNMapView {
         terrain = nil
         let dem = MLNRasterDEMSource(
             identifier: Self.terrainSourceIdentifier,
-            tileURLTemplates: [authenticatedURL(source.tileURL)],
+            tileURLTemplates: source.tileSet.tiles.map(authenticatedURL),
             options: Self.options(for: source)
         )
         style.addSource(dem)
@@ -395,14 +596,21 @@ public final class TileDriveMapView: MLNMapView {
 
     static func options(for source: TerrainSource) -> [MLNTileSourceOption: Any] {
         let encoding: MLNDEMEncoding = source.encoding == .terrarium ? .terrarium : .mapbox
-        var options: [MLNTileSourceOption: Any] = [
-            .tileSize: NSNumber(value: TerrainSource.tileSize),
-            demEncodingOption: NSNumber(value: encoding.rawValue),
-        ]
-        if let zoom = source.tileSet.minZoom { options[.minimumZoomLevel] = NSNumber(value: zoom) }
-        if let zoom = source.tileSet.maxZoom { options[.maximumZoomLevel] = NSNumber(value: zoom) }
-        if let bounds = source.tileSet.bounds { options[.coordinateBounds] = boxed(bounds) }
-        if let attribution = source.tileSet.attribution { options[.attributionHTMLString] = attribution }
+        var options = Self.options(for: source.tileSet, tileSize: source.size)
+        options[demEncodingOption] = NSNumber(value: encoding.rawValue)
+        return options
+    }
+
+    static let tileSchemeOption = MLNTileSourceOption(rawValue: "MLNTileSourceOptionTileCoordinateSystem")
+
+    static func options(for tileSet: TileSetInfo, tileSize: Int) -> [MLNTileSourceOption: Any] {
+        var options: [MLNTileSourceOption: Any] = [.tileSize: NSNumber(value: tileSize)]
+        if let zoom = tileSet.minZoom { options[.minimumZoomLevel] = NSNumber(value: zoom) }
+        if let zoom = tileSet.maxZoom { options[.maximumZoomLevel] = NSNumber(value: zoom) }
+        if let bounds = tileSet.bounds { options[.coordinateBounds] = boxed(bounds) }
+        if let attribution = tileSet.attribution { options[.attributionHTMLString] = attribution }
+        // MLNTileCoordinateSystemTMS
+        if tileSet.usesTMS { options[tileSchemeOption] = NSNumber(value: 1) }
         return options
     }
 
@@ -427,11 +635,58 @@ public final class TileDriveMapView: MLNMapView {
     private func reportMissingStyle() { report(Self.missingStyle) }
 
     private func report(_ error: Error) {
+        let error = TileDriveError.sanitized(error)
         if let onError {
             onError(error)
         } else {
-            NSLog("TileDrive: %@", error.localizedDescription)
+            NSLog("TileDrive: %@", Redaction.redact(error.localizedDescription))
         }
+    }
+}
+
+/// An immutable style document passed to a loading task.
+private struct StyleDocument: @unchecked Sendable {
+    let value: [String: Any]?
+}
+
+/// Observers and the pending style document of one map view.
+private final class MapEvents: @unchecked Sendable {
+    var renewal: DeliveryRenewal?
+    var listener: UUID?
+    var foreground: NSObjectProtocol?
+    var style: NSKeyValueObservation?
+
+    private let lock = NSLock()
+    private var expected: URL?
+    private var arrived: Data?
+
+    func expect(_ url: URL?) {
+        lock.lock(); defer { lock.unlock() }
+        expected = url
+        arrived = nil
+    }
+
+    func expects(_ url: URL) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return expected == url
+    }
+
+    func store(_ data: Data, for url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        if expected == url { arrived = data }
+    }
+
+    func take() -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        let data = arrived
+        arrived = nil
+        return data
+    }
+
+    func stop() {
+        if let listener { renewal?.removeListener(listener) }
+        if let foreground { NotificationCenter.default.removeObserver(foreground) }
+        style?.invalidate()
     }
 }
 #endif

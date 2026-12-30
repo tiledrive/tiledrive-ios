@@ -13,6 +13,7 @@ struct OriginScopedAuth: Sendable, CustomStringConvertible, CustomReflectable {
         self.trusted = trusted
         if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             token = apiKey
+            Redaction.register(apiKey)
             embedded = trusted == nil ? nil : EmbeddedToken(token: apiKey, origin: origin)
         } else {
             token = nil
@@ -64,6 +65,7 @@ final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable
     private let auth: OriginScopedAuth
     private let lock = NSLock()
     private var active: Bool
+    private var stayed = true
     private let forceKey: Bool
 
     init(auth: OriginScopedAuth, active: Bool, forceKey: Bool = false) {
@@ -77,10 +79,17 @@ final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable
         return active
     }
 
+    /// True when every hop stayed on the trusted origin, with or without a token.
+    var stayedOnOrigin: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stayed
+    }
+
     func next(_ request: URLRequest) -> URLRequest {
         var next = request
         lock.lock()
         if !auth.authorizes(next.url) { active = false }
+        if !auth.isTrusted(next.url) { stayed = false }
         let keep = active
         lock.unlock()
         next.setValue(nil, forHTTPHeaderField: OriginScopedAuth.headerName)
@@ -106,9 +115,21 @@ final class Transport: @unchecked Sendable {
     let session: URLSession
     private let ownsSession: Bool
     private let timeout: TimeInterval?
+    let renewal: DeliveryRenewal?
 
-    init(auth: OriginScopedAuth, session: URLSession?, timeout: TimeInterval) {
+    /// Result of one exchange.
+    struct Reply {
+        var data: Data
+        var response: HTTPURLResponse
+        /// Every hop stayed authenticated on the trusted origin.
+        var trusted: Bool
+        /// Every hop stayed on the trusted origin.
+        var onOrigin: Bool
+    }
+
+    init(auth: OriginScopedAuth, session: URLSession?, timeout: TimeInterval, renewal: DeliveryRenewal? = nil) {
         self.auth = auth
+        self.renewal = renewal
         if let session {
             self.session = session
             ownsSession = false
@@ -125,6 +146,16 @@ final class Transport: @unchecked Sendable {
             ownsSession = true
             self.timeout = interval
         }
+        renewal?.configure { [weak self] url, authenticate in
+            guard let self else { throw URLError(.cancelled) }
+            var request = URLRequest(url: url)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let reply = try await self.deliver(request, authenticate: authenticate, learn: false)
+            return DeliveryRenewal.Issued(
+                status: reply.response.statusCode,
+                body: reply.onOrigin ? reply.data : Data(),
+                serverTime: DeliveryRenewal.serverTime(reply.response))
+        }
     }
 
     deinit {
@@ -138,38 +169,81 @@ final class Transport: @unchecked Sendable {
 
     /// Sends a request and reports whether every hop stayed authenticated on the trusted origin.
     func exchange(_ original: URLRequest, authenticate: Bool = true) async throws -> (Data, HTTPURLResponse, Bool) {
+        let reply = try await reply(to: original, authenticate: authenticate)
+        return (reply.data, reply.response, reply.trusted)
+    }
+
+    /// Sends a request. A signed request carries the newest delivery token for
+    /// the same grant, so usage stays with the account that the token names.
+    func reply(to original: URLRequest, authenticate: Bool = true) async throws -> Reply {
+        guard let renewal, let url = original.url,
+              original.value(forHTTPHeaderField: OriginScopedAuth.headerName) == nil,
+              let presented = renewal.token(in: url) else {
+            return try await deliver(original, authenticate: authenticate, learn: true)
+        }
+        func signed(_ token: DeliveryToken) -> URLRequest {
+            var request = original
+            if token != presented { request.url = DeliveryToken.replacing(in: url, with: token) }
+            return request
+        }
+        let sent = await renewal.current(presented, for: url)
+        try Task.checkCancellation()
+        var reply = try await deliver(signed(sent), authenticate: authenticate, learn: true)
+        let method = original.httpMethod ?? "GET"
+        if reply.response.statusCode == 401, reply.onOrigin, method == "GET" || method == "HEAD",
+           let fresh = await renewal.replacement(for: sent, url: url), fresh != sent {
+            try Task.checkCancellation()
+            reply = try await deliver(signed(fresh), authenticate: authenticate, learn: true)
+        }
+        return reply
+    }
+
+    private func deliver(_ original: URLRequest, authenticate: Bool, learn: Bool) async throws -> Reply {
         var request = original
         if let timeout { request.timeoutInterval = timeout }
         let callerAuthorized = request.value(forHTTPHeaderField: OriginScopedAuth.headerName) != nil
         let active = authenticate && !callerAuthorized && auth.authorizes(request.url)
         guard active, let embedded = auth.embedded, let url = request.url else {
-            return try await perform(request, active: false, callerAuthorized: callerAuthorized, forceKey: false).result
+            let reply = try await perform(request, active: false, callerAuthorized: callerAuthorized, forceKey: false).result
+            if learn, !callerAuthorized, let url = request.url, reply.onOrigin { observe(reply, from: url, method: request.httpMethod) }
+            return reply
         }
         let clean = auth.withoutToken(url)
         request.url = clean
         var outcome = try await perform(request, active: true, callerAuthorized: false, forceKey: false)
 
         let method = request.httpMethod ?? "GET"
-        let status = outcome.result.1.statusCode
+        let status = outcome.result.response.statusCode
         if let id = embedded.tileset(path: clean.path), method == "GET" || method == "HEAD",
-           !outcome.keyed, outcome.result.2, status == 401 || status == 404, !EmbeddedToken.hasCredential(clean) {
+           !outcome.keyed, outcome.result.trusted, status == 401 || status == 404, !EmbeddedToken.hasCredential(clean) {
             // Community tilesets on TileDrive Cloud accept the token only in the query.
             outcome = try await perform(request, active: true, callerAuthorized: false, forceKey: true)
-            if (200..<300).contains(outcome.result.1.statusCode) { embedded.remember(id) }
+            if (200..<300).contains(outcome.result.response.statusCode) { embedded.remember(id) }
         }
-        var (data, response, trusted) = outcome.result
-        if trusted, response.statusCode != 206 {
-            let type = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-            if type.contains("json") || clean.path.hasSuffix(".json"), let stripped = embedded.strip(data) {
-                data = stripped
-            }
+        var reply = outcome.result
+        if reply.trusted, Self.isJSON(reply.response, path: clean.path) {
+            if learn { observe(reply, from: clean, method: method) }
+            if let stripped = embedded.strip(reply.data) { reply.data = stripped }
         }
-        return (data, response, trusted)
+        return reply
+    }
+
+    private static func isJSON(_ response: HTTPURLResponse, path: String) -> Bool {
+        guard response.statusCode != 206 else { return false }
+        let type = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        return type.contains("json") || path.hasSuffix(".json")
+    }
+
+    private func observe(_ reply: Reply, from url: URL, method: String?) {
+        guard let renewal, (200..<300).contains(reply.response.statusCode),
+              Self.isJSON(reply.response, path: url.path), DeliveryToken.mayContain(reply.data) else { return }
+        let issuer = (method ?? "GET") == "GET" && !url.absoluteString.contains("delivery=") ? url : nil
+        renewal.observe(reply.data, issuer: issuer, serverTime: DeliveryRenewal.serverTime(reply.response))
     }
 
     private func perform(
         _ original: URLRequest, active: Bool, callerAuthorized: Bool, forceKey: Bool
-    ) async throws -> (result: (Data, HTTPURLResponse, Bool), keyed: Bool) {
+    ) async throws -> (result: Reply, keyed: Bool) {
         var request = original
         let keyed = active ? auth.authorize(&request, forceKey: forceKey) : false
         let guardian = RedirectGuard(auth: auth, active: active, forceKey: forceKey)
@@ -183,6 +257,9 @@ final class Transport: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw TileDriveError("Response is not HTTP", kind: .invalidResponse)
         }
-        return ((data, http, guardian.isActive && auth.isTrusted(http.url)), keyed)
+        let trustedHost = auth.isTrusted(http.url)
+        let reply = Reply(data: data, response: http, trusted: guardian.isActive && trustedHost,
+                          onOrigin: guardian.stayedOnOrigin && trustedHost && auth.isTrusted(original.url))
+        return (reply, keyed)
     }
 }

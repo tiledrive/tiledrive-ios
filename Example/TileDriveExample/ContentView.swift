@@ -93,6 +93,7 @@ final class ExampleModel: ObservableObject {
     func toggleBuildings() {
         buildingsVisible.toggle()
         map?.setLayerVisible("buildings", visible: buildingsVisible)
+        map?.setLayerVisible("scbm-buildings", visible: buildingsVisible)
         status = buildingsVisible ? "Buildings visible" : "Buildings hidden"
     }
 
@@ -110,6 +111,17 @@ final class ExampleModel: ObservableObject {
             return
         }
         status = "Loading shaded relief"
+        if settings.terrain == nil {
+            // Prefer terrain described by the map style.
+            let described: Result<TerrainEncoding, Error> = await withCheckedContinuation { continuation in
+                map.enableStyleTerrain(exaggeration: 0.6) { continuation.resume(returning: $0) }
+            }
+            if case .success(let encoding) = described {
+                reliefVisible = true
+                status = "Shaded relief from the map style (\(encoding.rawValue))"
+                return
+            }
+        }
         do {
             let dataset: String
             if let chosen = settings.terrain {

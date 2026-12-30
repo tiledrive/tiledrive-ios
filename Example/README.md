@@ -16,7 +16,7 @@ This example demonstrates basemaps, published maps, layers, 3D buildings, shaded
 | `TILEDRIVE_ARCHIVE` | `planet` | Basemap archive |
 | `TILEDRIVE_STYLE` | `light` | Basemap style |
 | `TILEDRIVE_MAP_ID` | None | Published map to load |
-| `TILEDRIVE_TERRAIN` | Discovered | Elevation dataset ID. By default the example picks a dataset that covers the map center. |
+| `TILEDRIVE_TERRAIN` | Discovered | Elevation dataset ID or terrain tileset ID. By default the example uses terrain described by the style, then a dataset that covers the map center. |
 | `TILEDRIVE_LAT`, `TILEDRIVE_LON` | `49.6116`, `6.1319` | Starting position |
 
 Without a token or URL, the example uses the public `https://basemaps.tiledrive.com` server and its `austria` archive. That server's elevation data covers Luxembourg only, so shaded relief appears outside the basemap.

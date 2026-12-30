@@ -18,7 +18,15 @@ public final class TileDriveClient: Sendable {
         self.config = config
         let valid = (try? config.validate()) != nil
         let auth = OriginScopedAuth(origin: config.origin, apiKey: valid ? config.token : nil)
-        transport = Transport(auth: auth, session: session, timeout: config.timeout)
+        let renewal = valid ? DeliveryRenewal(origin: config.origin, basemap: config.basemapOrigin, canAuthenticate: auth.isEnabled) : nil
+        transport = Transport(auth: auth, session: session, timeout: config.timeout, renewal: renewal)
+    }
+
+    var hasApiKey: Bool { transport.auth.isEnabled }
+
+    /// Reads a JSON document by absolute URL.
+    func document(_ url: URL) async throws -> [String: Any] {
+        try await requestJSON(method: "GET", url: url)
     }
 
     public func styleURL(archive: String, style: String) -> URL {
@@ -109,7 +117,15 @@ public final class TileDriveClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try Self.encodeJSON(body)
         }
-        let (data, response) = try await transport.send(request, authenticate: auth)
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+            (data, response) = try await transport.send(request, authenticate: auth)
+        } catch {
+            // Network errors can carry the failing URL.
+            if url.absoluteString.contains("delivery=") { throw TileDriveError.sanitized(error) }
+            throw error
+        }
         guard (200..<300).contains(response.statusCode) else {
             throw transport.auth.redact(TileDriveError.from(status: response.statusCode, data: data))
         }

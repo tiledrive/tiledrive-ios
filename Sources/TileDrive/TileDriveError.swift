@@ -47,13 +47,27 @@ public struct TileDriveError: Error, LocalizedError, Sendable {
     }
 
     func redacting(_ secret: String?) -> TileDriveError {
-        guard let secret, !secret.isEmpty else { return self }
-        return TileDriveError(
-            message.replacingOccurrences(of: secret, with: "<redacted>"),
-            status: status,
-            detail: detail?.replacingOccurrences(of: secret, with: "<redacted>"),
-            kind: kind
-        )
+        func clean(_ text: String) -> String {
+            guard let secret, !secret.isEmpty else { return Redaction.redact(text) }
+            return Redaction.redact(text.replacingOccurrences(of: secret, with: "<redacted>"))
+        }
+        return TileDriveError(clean(message), status: status, detail: detail.map(clean), kind: kind)
+    }
+
+    /// Removes credentials from any error before it reaches the application or a log.
+    static func sanitized(_ error: Error) -> Error {
+        if let known = error as? TileDriveError { return known.redacting(nil) }
+        let original = error as NSError
+        let description = original.localizedDescription
+        let clean = Redaction.redact(description)
+        let carriesURL = original.userInfo.keys.contains { $0.contains("URL") }
+        guard carriesURL || clean != description else { return error }
+        var info: [String: Any] = [NSLocalizedDescriptionKey: clean]
+        if let failing = (original.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString,
+           let safe = URL(string: DeliveryToken.unsigned(failing)) {
+            info[NSURLErrorFailingURLErrorKey] = safe
+        }
+        return NSError(domain: original.domain, code: original.code, userInfo: info)
     }
 
     /// Reads a string, a FastAPI validation list, or a nested error object.
@@ -72,6 +86,61 @@ public struct TileDriveError: Error, LocalizedError, Sendable {
         default:
             return nil
         }
+    }
+}
+
+/// A tile, or the TileJSON of a tile source, that failed to load.
+public struct TileLoadError: Error, LocalizedError, Equatable, Sendable {
+    public let message: String
+    /// HTTP status, or `nil` for a network failure.
+    public let status: Int?
+    /// The failed URL with API tokens and signed delivery tokens removed.
+    public let url: String
+    /// Tile coordinates. They are `nil` when a source description failed.
+    public let z: Int?
+    public let x: Int?
+    public let y: Int?
+
+    public var errorDescription: String? { message }
+}
+
+/// A map request that failed.
+struct MapFailure: Sendable {
+    let request: URL
+    let status: Int?
+    let reason: String?
+
+    var url: String { Redaction.redact(request.absoluteString) }
+
+    var tile: (z: Int, x: Int, y: Int)? { Self.coordinates(request.path) }
+
+    func message(_ what: String) -> String {
+        let cause = status.map { "HTTP \($0)" } ?? reason ?? "network error"
+        return "\(what) failed to load (\(cause)): \(url)"
+    }
+
+    var styleError: TileDriveError { TileDriveError(message("Map style"), status: status) }
+
+    /// The tile error to report, or nil for failures MapLibre treats as expected.
+    var tileError: TileLoadError? {
+        guard status != 404 else { return nil }
+        let path = request.path
+        let tile = Self.coordinates(path)
+        if tile == nil, ["/fonts/", "/glyphs/", "/sprites/"].contains(where: { path.contains($0) }) { return nil }
+        return TileLoadError(message: message(tile == nil ? "Tile source" : "Tile"), status: status, url: url,
+                             z: tile?.z, x: tile?.x, y: tile?.y)
+    }
+
+    private static let pattern = try? NSRegularExpression(
+        pattern: #"/([0-9]{1,2})/([0-9]{1,8})/([0-9]{1,8})(?:@[0-9]+x)?(?:\.[A-Za-z0-9]+)?$"#)
+
+    static func coordinates(_ path: String) -> (z: Int, x: Int, y: Int)? {
+        let text = path as NSString
+        guard let match = pattern?.firstMatch(in: path, range: NSRange(location: 0, length: text.length)),
+              let z = Int(text.substring(with: match.range(at: 1))),
+              let x = Int(text.substring(with: match.range(at: 2))),
+              let y = Int(text.substring(with: match.range(at: 3))) else { return nil }
+        return (z, x, y)
     }
 }
 
