@@ -194,4 +194,6 @@ The tests use local HTTP servers and need macOS with Xcode:
 xcodebuild test -scheme TileDrive -destination 'platform=iOS Simulator,name=iPhone 16'
 ```
 
+`MapRenderingTests` checks that MapLibre draws private tilesets and public maps after their signed URLs renew. Set `TEST_RUNNER_TILEDRIVE_LIVE_MAP_ID` to the ID of a public map on TileDrive Cloud to include a live renewal and rendering check.
+
 GitHub Actions runs the tests and builds the example on a macOS runner.

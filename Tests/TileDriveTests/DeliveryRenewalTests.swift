@@ -18,6 +18,8 @@ final class FakeCloud: @unchecked Sendable {
     var tile = Data("tile".utf8)
     var dem = Data("dem".utf8)
     var camera: [String: Any] = ["center": [-75.7, 45.4], "zoom": 12, "bearing": 30, "pitch": 20]
+    /// Answers requests before the built-in routes. Set it before the first request.
+    var extra: ((TestServer.Request) -> TestServer.Response?)?
 
     init() throws {
         server = try TestServer()
@@ -81,8 +83,10 @@ final class FakeCloud: @unchecked Sendable {
             let expires = DeliveryToken(token)?.expires ?? 0
             let valid = locked { !revoked.contains(token) && expires > time }
             guard valid else { return .json(#"{"detail":"expired"}"#, status: 401) }
+            if let response = extra?(request) { return response }
             return .bytes(path.contains("/services/76/") ? dem : tile, type: "image/png")
         }
+        if let response = extra?(request) { return response }
         switch path {
         case "/maps/19/style.json":
             return issuer {

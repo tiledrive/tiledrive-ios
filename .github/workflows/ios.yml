@@ -49,6 +49,8 @@ jobs:
         run: xcodebuild -resolvePackageDependencies -scheme TileDrive -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}"
 
       - name: Test TileDrive SDK
+        env:
+          TEST_RUNNER_TILEDRIVE_LIVE_MAP_ID: "19"
         run: xcodebuild test -scheme TileDrive -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO
 
       - name: Install XcodeGen
