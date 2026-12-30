@@ -2,7 +2,7 @@ name: TileDriveExample
 options:
   bundleIdPrefix: com.tiledrive
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "15.5"
   createIntermediateGroups: true
 packages:
   TileDrive:
@@ -24,6 +24,6 @@ targets:
         PRODUCT_NAME: TileDriveExample
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.1.1"
+        CURRENT_PROJECT_VERSION: "2"
         CODE_SIGNING_ALLOWED: NO

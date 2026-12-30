@@ -4,7 +4,8 @@ import PackageDescription
 let package = Package(
     name: "TileDrive",
     platforms: [
-        .iOS(.v15),
+        // MapLibre Native 7 requires iOS 15.5.
+        .iOS("15.5"),
     ],
     products: [
         .library(name: "TileDrive", targets: ["TileDrive"]),
@@ -21,7 +22,10 @@ let package = Package(
         ),
         .testTarget(
             name: "TileDriveTests",
-            dependencies: ["TileDrive"]
+            dependencies: [
+                "TileDrive",
+                .product(name: "MapLibre", package: "maplibre-gl-native-distribution"),
+            ]
         ),
     ]
 )

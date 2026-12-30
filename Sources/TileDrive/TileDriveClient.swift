@@ -1,39 +1,44 @@
 import Foundation
 
-public final class TileDriveClient: @unchecked Sendable {
+/// Client for the TileDrive REST and Location APIs.
+///
+/// The client is immutable and safe to share between tasks. It sends
+/// `config.apiKey` only to the origin (scheme, host, and port) of `config.url`.
+/// The same policy applies when a custom `session` is supplied.
+public final class TileDriveClient: Sendable {
     public let config: TileDriveConfig
-    public let session: URLSession
-    public lazy var location = LocationAPI(client: self)
+    let transport: Transport
+
+    public var session: URLSession { transport.session }
+
+    /// Location APIs on the configured Basemap Server.
+    public var location: LocationAPI { LocationAPI(client: self) }
 
     public init(config: TileDriveConfig, session: URLSession? = nil) {
         self.config = config
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = config.timeout
-            self.session = URLSession(configuration: configuration)
-        }
+        let valid = (try? config.validate()) != nil
+        let auth = OriginScopedAuth(origin: config.origin, apiKey: valid ? config.token : nil)
+        transport = Transport(auth: auth, session: session, timeout: config.timeout)
     }
 
     public func styleURL(archive: String, style: String) -> URL {
-        join(config.basemapOrigin, "/styles/\(archive)/\(style).json")
+        build(config.basemapOrigin) { "/styles/\(try URLText.segment(archive))/\(try URLText.segment(style)).json" }
     }
 
     public func tileJSONURL(archive: String) -> URL {
-        join(config.basemapOrigin, "/tiles/\(archive).json")
+        build(config.basemapOrigin) { "/tiles/\(try URLText.segment(archive)).json" }
     }
 
     public func publishedMapStyleURL(id: String) -> URL {
-        join(config.origin, "/maps/\(id)/style.json")
+        build(config.origin) { "/maps/\(try URLText.segment(id))/style.json" }
     }
 
     public func tilesetStyleURL(id: String) -> URL {
-        join(config.origin, "/tiles/services/\(id)/style.json")
+        build(config.origin) { "/tiles/services/\(try URLText.segment(id))/style.json" }
     }
 
     public func tilesetTileJSONURL(id: String) -> URL {
-        join(config.origin, "/tiles/services/\(id)/tiles.json")
+        build(config.origin) { "/tiles/services/\(try URLText.segment(id))/tiles.json" }
     }
 
     public func account() async throws -> [String: Any] {
@@ -44,74 +49,107 @@ public final class TileDriveClient: @unchecked Sendable {
         try await getJSON(path: "/api/v1/maps")
     }
 
+    public func tilesets() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/tilesets")
+    }
+
     public func publishedMap(id: String) async throws -> [String: Any] {
-        try await requestJSON(method: "GET", url: join(config.origin, "/api/public/view/maps/\(id)"), auth: false)
+        let url = try resolve(config.origin, "/api/public/view/maps/\(try URLText.segment(id))")
+        return try await requestJSON(method: "GET", url: url, auth: false)
     }
 
     public func publishedMapStyle(id: String) async throws -> [String: Any] {
-        try await requestJSON(method: "GET", url: publishedMapStyleURL(id: id), auth: false)
+        let url = try resolve(config.origin, "/maps/\(try URLText.segment(id))/style.json")
+        return try await requestJSON(method: "GET", url: url, auth: false)
     }
 
     public func tilesetTileJSON(id: String) async throws -> [String: Any] {
-        try await getJSON(path: "/api/v1/tilesets/\(id)/tilejson")
+        try await getJSON(path: "/api/v1/tilesets/\(try URLText.segment(id))/tilejson")
     }
 
     public func tilesetStyleJSON(id: String) async throws -> [String: Any] {
-        try await getJSON(path: "/api/v1/tilesets/\(id)/style.json")
+        try await getJSON(path: "/api/v1/tilesets/\(try URLText.segment(id))/style.json")
     }
 
     public func getJSON(path: String, query: [String: String?] = [:]) async throws -> [String: Any] {
-        try await requestJSON(method: "GET", url: join(config.origin, path), query: query)
+        try await requestJSON(method: "GET", url: resolve(config.origin, path, query: query))
     }
 
     public func locationJSON(method: String, path: String, query: [String: String?] = [:], body: [String: Any]? = nil) async throws -> [String: Any] {
-        try await requestJSON(method: method, url: join(config.basemapOrigin, path), query: query, body: body)
+        try await requestJSON(method: method, url: resolve(config.basemapOrigin, path, query: query), body: body)
     }
 
     public func locationData(method: String, path: String, query: [String: String?] = [:], body: [String: Any]? = nil) async throws -> Data {
-        try await requestData(method: method, url: join(config.basemapOrigin, path), query: query, body: body, auth: true)
+        try await requestData(method: method, url: resolve(config.basemapOrigin, path, query: query), body: body, auth: true)
     }
 
-    func requestJSON(method: String, url: URL, query: [String: String?] = [:], body: [String: Any]? = nil, auth: Bool = true) async throws -> [String: Any] {
-        let data = try await requestData(method: method, url: url, query: query, body: body, auth: auth)
-        if data.isEmpty { return [:] }
-        let object = try JSONSerialization.jsonObject(with: data)
-        return object as? [String: Any] ?? ["value": object]
+    func resolve(_ base: URL, _ path: String, query: [String: String?] = [:]) throws -> URL {
+        try config.validate()
+        return try URLText.join(base, path, query: query)
     }
 
-    func requestData(method: String, url: URL, query: [String: String?] = [:], body: [String: Any]? = nil, auth: Bool = true) async throws -> Data {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
-        let items = query.compactMap { key, value -> URLQueryItem? in
-            guard let value else { return nil }
-            return URLQueryItem(name: key, value: value)
+    func requestJSON(method: String, url: URL, body: [String: Any]? = nil, auth: Bool = true) async throws -> [String: Any] {
+        let data = try await requestData(method: method, url: url, body: body, auth: auth)
+        return try Self.decodeJSON(data)
+    }
+
+    func requestData(method: String, url: URL, body: [String: Any]? = nil, auth: Bool = true) async throws -> Data {
+        try config.validate()
+        let method = method.uppercased()
+        guard ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(method) else {
+            throw TileDriveError("Unsupported HTTP method", kind: .invalidRequest)
         }
-        if !items.isEmpty { components.queryItems = items }
-        var request = URLRequest(url: components.url!)
+        var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if auth, let apiKey = config.apiKey, !apiKey.isEmpty {
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
         if let body {
+            guard method != "GET", method != "HEAD" else {
+                throw TileDriveError("\(method) requests cannot have a body", kind: .invalidRequest)
+            }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try Self.encodeJSON(body)
         }
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status >= 400 {
-            throw TileDriveError.from(status: status, data: data)
+        let (data, response) = try await transport.send(request, authenticate: auth)
+        guard (200..<300).contains(response.statusCode) else {
+            throw transport.auth.redact(TileDriveError.from(status: response.statusCode, data: data))
         }
         return data
     }
 
-    private func join(_ base: URL, _ path: String) -> URL {
-        let prefix = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let suffix = path.hasPrefix("/") ? path : "/\(path)"
-        return URL(string: prefix + suffix)!
+    static func encodeJSON(_ body: [String: Any]) throws -> Data {
+        // JSONSerialization raises an Objective-C exception for invalid input.
+        guard JSONSerialization.isValidJSONObject(body) else {
+            throw TileDriveError("Request body is not valid JSON", kind: .invalidRequest)
+        }
+        do {
+            return try JSONSerialization.data(withJSONObject: body)
+        } catch {
+            throw TileDriveError("Request body is not valid JSON", kind: .invalidRequest)
+        }
+    }
+
+    static func decodeJSON(_ data: Data) throws -> [String: Any] {
+        if data.allSatisfy({ $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }) { return [:] }
+        let object: Any
+        do {
+            object = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        } catch {
+            throw TileDriveError("Response is not valid JSON", kind: .invalidResponse)
+        }
+        return object as? [String: Any] ?? ["value": object]
+    }
+
+    private func build(_ base: URL, _ path: () throws -> String) -> URL {
+        (try? resolve(base, path())) ?? URLText.invalid
     }
 }
 
-public final class LocationAPI: @unchecked Sendable {
+extension TileDriveClient: CustomStringConvertible, CustomReflectable {
+    public var description: String { "TileDriveClient(config: \(config))" }
+    public var customMirror: Mirror { Mirror(self, children: ["config": config]) }
+}
+
+public final class LocationAPI: Sendable {
     private let client: TileDriveClient
     init(client: TileDriveClient) { self.client = client }
 
@@ -180,8 +218,16 @@ public final class LocationAPI: @unchecked Sendable {
         try await client.locationJSON(method: "GET", path: "/api/elevation/datasets")
     }
 
+    /// Elevation datasets on the configured Basemap Server.
+    public func listElevationDatasets() async throws -> [ElevationDataset] {
+        ElevationDataset.list(from: try await elevationDatasets())
+    }
+
     public func geolocate(address: String? = nil) async throws -> [String: Any] {
-        let path = address.map { "/api/geolocation/ip/\($0)" } ?? "/api/geolocation/ip"
+        var path = "/api/geolocation/ip"
+        if let address, !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            path += "/" + (try URLText.segment(address))
+        }
         return try await client.locationJSON(method: "GET", path: path)
     }
 
@@ -190,7 +236,7 @@ public final class LocationAPI: @unchecked Sendable {
     }
 
     public func crs(_ code: String) async throws -> [String: Any] {
-        try await client.locationJSON(method: "GET", path: "/api/coordinates/crs/\(code)")
+        try await client.locationJSON(method: "GET", path: "/api/coordinates/crs/\(try URLText.segment(code))")
     }
 
     public func coordinateOperations(source: String, target: String) async throws -> [String: Any] {
@@ -208,14 +254,21 @@ public final class LocationAPI: @unchecked Sendable {
     }
 
     public func staticMap(archive: String, style: String, query: [String: String?]) async throws -> Data {
-        try await client.locationData(method: "GET", path: "/api/static-maps/\(archive)/\(style)", query: query)
+        try await client.locationData(method: "GET", path: staticMapPath(archive, style), query: query)
     }
 
     public func staticMap(archive: String, style: String, body: [String: Any]) async throws -> Data {
-        try await client.locationData(method: "POST", path: "/api/static-maps/\(archive)/\(style)", body: body)
+        try await client.locationData(method: "POST", path: staticMapPath(archive, style), body: body)
     }
 
     public func renderedTileJSON(archive: String, style: String) async throws -> [String: Any] {
-        try await client.locationJSON(method: "GET", path: "/tiles/rendered/\(archive)/\(style).json")
+        try await client.locationJSON(
+            method: "GET",
+            path: "/tiles/rendered/\(try URLText.segment(archive))/\(try URLText.segment(style)).json"
+        )
+    }
+
+    private func staticMapPath(_ archive: String, _ style: String) throws -> String {
+        "/api/static-maps/\(try URLText.segment(archive))/\(try URLText.segment(style))"
     }
 }
