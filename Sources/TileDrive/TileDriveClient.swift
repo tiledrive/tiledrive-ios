@@ -2,7 +2,7 @@ import Foundation
 
 /// Client for the TileDrive REST and Location APIs.
 ///
-/// The client is immutable and safe to share between tasks. It sends
+/// The client is safe to share between tasks. It sends
 /// `config.apiKey` only to the origin (scheme, host, and port) of `config.url`.
 /// It also renews signed delivery URLs before they expire.
 /// The same policy applies when a custom `session` is supplied.
@@ -24,6 +24,35 @@ public final class TileDriveClient: Sendable {
     }
 
     var hasApiKey: Bool { transport.auth.isEnabled }
+
+    /// Sets the access token of the private tileset `id`. TileDrive shows this
+    /// token once, as `access_token`, when a private tileset is published or its
+    /// token is rotated. It is separate from `config.apiKey` and works without one.
+    ///
+    /// The token is sent in the `X-Spatial-Token` header, only to the tile,
+    /// raster, and OGC routes of this tileset on the origin (scheme, host, and
+    /// port) of `config.url`. It is never sent to another host, through a
+    /// cross-origin redirect, or with a signed delivery URL. The SDK holds the
+    /// token in memory only, and only this client and its maps use it.
+    ///
+    /// Call this before loading the tileset. Calling it again replaces the token
+    /// for later requests.
+    ///
+    /// - Throws: ``TileDriveError`` when `id` is not a number, when `token` is
+    ///   empty or contains characters that a header cannot carry, or when the
+    ///   configuration is invalid.
+    public func setTilesetToken(_ token: String, for id: String) throws {
+        try config.validate()
+        try transport.auth.tilesetTokens.set(token, for: id)
+    }
+
+    /// Stops sending the access token of tileset `id`. Tiles already drawn stay
+    /// until the style reloads.
+    public func removeTilesetToken(for id: String) {
+        transport.auth.tilesetTokens.remove(id)
+    }
+
+    func hasTilesetToken(_ id: String) -> Bool { transport.auth.tilesetTokens.has(id) }
 
     /// Reads a JSON document by absolute URL.
     func document(_ url: URL) async throws -> [String: Any] {
@@ -72,12 +101,30 @@ public final class TileDriveClient: Sendable {
         return try await requestJSON(method: "GET", url: url, auth: false)
     }
 
+    /// TileJSON of a tileset. For a private tileset with an access token from
+    /// ``setTilesetToken(_:for:)``, this also works without an API token.
     public func tilesetTileJSON(id: String) async throws -> [String: Any] {
-        try await getJSON(path: "/api/v1/tilesets/\(try URLText.segment(id))/tilejson")
+        try await tilesetDocument(id, "tilejson") { try await TilesetResolver(client: self).privateTileJSON($0) }
     }
 
+    /// MapLibre style of a tileset. For a private tileset with an access token
+    /// from ``setTilesetToken(_:for:)``, this also works without an API token.
     public func tilesetStyleJSON(id: String) async throws -> [String: Any] {
-        try await getJSON(path: "/api/v1/tilesets/\(try URLText.segment(id))/style.json")
+        try await tilesetDocument(id, "style.json") { try await self.getJSON(path: "/tiles/services/\($0)/style.json") }
+    }
+
+    private func tilesetDocument(
+        _ tilesetId: String, _ name: String, fallback: (String) async throws -> [String: Any]
+    ) async throws -> [String: Any] {
+        let id = try URLText.segment(tilesetId)
+        let path = "/api/v1/tilesets/\(id)/\(name)"
+        guard hasTilesetToken(id) else { return try await getJSON(path: path) }
+        guard hasApiKey else { return try await fallback(id) }
+        do {
+            return try await getJSON(path: path)
+        } catch let error as TileDriveError where TilesetResolver.refused(error) {
+            return try await fallback(id)
+        }
     }
 
     public func getJSON(path: String, query: [String: String?] = [:]) async throws -> [String: Any] {

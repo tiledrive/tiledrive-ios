@@ -1,9 +1,12 @@
 # Changelog
 
-## 0.1.1
+## 0.2.0
+
+This is the first release after 0.1.0. It includes the work prepared as 0.1.1, which was not released separately.
 
 ### Security
 
+- Each private tileset token is sent only to the delivery routes of its own tileset on the configured origin. It is dropped when a redirect leaves that origin, is never sent with a signed delivery URL, and is removed from error messages.
 - The API token is sent only to the origin (scheme, host, and port) of `TileDriveConfig.url`. Version 0.1.0 put the token in MapLibre's shared session headers, where every host a map contacted could receive it. If a 0.1.0 app loaded styles that reference third-party hosts, revoke and replace its token.
 - Each `TileDriveMapView` keeps its own credentials. Other map views cannot inherit them.
 - The token is dropped when a redirect leaves the trusted origin and is not restored later in the same redirect chain.
@@ -30,6 +33,7 @@
 
 ### Added
 
+- `TileDriveClient.setTilesetToken(_:for:)` and `removeTilesetToken(for:)` for private tilesets that require the `X-Spatial-Token` header. They work with styles, vector and raster overlays, and shaded relief, with or without an API token.
 - `TileDriveConfig(urlString:apiKey:basemapUrlString:timeout:)` and `validate()`.
 - `TileDriveError.kind`.
 - `TileDriveClient.tilesets()` and `LocationAPI.listElevationDatasets()`.

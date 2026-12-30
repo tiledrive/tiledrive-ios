@@ -259,7 +259,8 @@ final class ScopedMapProtocol: URLProtocol, @unchecked Sendable {
                 let response = result.response
                 var body = result.data
                 if response.statusCode >= 400, !Task.isCancelled {
-                    scope.failed(MapFailure(request: real, status: response.statusCode, reason: nil))
+                    let isPrivate = scope.transport.auth.tilesetToken(for: real) != nil
+                    scope.failed(MapFailure(request: real, status: response.statusCode, reason: nil, isPrivate: isPrivate))
                 }
                 // After a cross-origin redirect the document is not treated as trusted.
                 if response.statusCode == 200, scope.trusts(result) {

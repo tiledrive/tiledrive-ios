@@ -10,6 +10,14 @@ import UIKit
 ///
 /// Signed delivery URLs are renewed automatically while the map is in use.
 /// Renewal changes only outgoing requests, so the camera and overlays stay in place.
+///
+/// Load styles with ``loadStyle(url:)``, ``loadStyle(json:)``, or one of the
+/// other loading methods. Assigning the inherited `styleURL` or `styleJSON`
+/// directly bypasses authentication, renewal, and error reporting.
+///
+/// Creating a map view replaces the delegate of the shared
+/// `MLNNetworkConfiguration` for the rest of the process. Replacing that
+/// delegate yourself stops TileDrive maps from loading.
 public final class TileDriveMapView: MLNMapView {
     public static let terrainSourceIdentifier = "tiledrive-terrain"
     public static let terrainLayerIdentifier = "tiledrive-hillshade"
@@ -27,7 +35,8 @@ public final class TileDriveMapView: MLNMapView {
 
     /// Called on the main thread when a tile or a tile source description on the
     /// TileDrive origin fails to load. HTTP 404 is not reported, because MapLibre
-    /// draws a missing tile as empty.
+    /// draws a missing tile as empty. The exception is the description of a
+    /// private tileset, which answers 404 when its access token is wrong.
     public var onTileError: ((TileLoadError) -> Void)?
 
     /// The style URL most recently requested through this view.
@@ -139,12 +148,15 @@ public final class TileDriveMapView: MLNMapView {
         open(client.publishedMapStyleURL(id: id), applySavedCamera: applySavedCamera)
     }
 
+    /// Loads the style of a tileset. For a private tileset, call
+    /// ``TileDriveClient/setTilesetToken(_:for:)`` first.
     public func loadTileset(id: String) {
         loadStyle(url: client.tilesetStyleURL(id: id))
     }
 
     /// Loads a style document. Use this instead of assigning `styleURL`, so that
-    /// resources on the TileDrive origin are authenticated.
+    /// resources on the TileDrive origin are authenticated, signed delivery URLs
+    /// are renewed, and load failures reach ``onError`` and ``onTileError``.
     public func loadStyle(url: URL) {
         open(url, applySavedCamera: false)
     }
@@ -181,8 +193,8 @@ public final class TileDriveMapView: MLNMapView {
         }
     }
 
-    /// Returns a URL or tile template that authenticates with this view's token
-    /// and keeps signed delivery URLs renewed. Use it for sources you add to
+    /// Returns a URL or tile template that authenticates with this view's API
+    /// token and private tileset tokens and keeps signed delivery URLs renewed. Use it for sources you add to
     /// `style` yourself. URLs on other origins are unchanged.
     public func authenticatedURL(_ url: String) -> String {
         scope?.scoped(url) ?? url

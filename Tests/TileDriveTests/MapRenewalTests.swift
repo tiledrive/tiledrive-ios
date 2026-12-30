@@ -233,5 +233,81 @@ final class MapRenewalTests: XCTestCase {
         XCTAssertNotNil(error.z)
         XCTAssertFalse(error.url.contains("hidden-value"))
     }
+
+    private func privateServer(other: TestServer, secret: String) throws -> TestServer {
+        let server = try TestServer()
+        let o = server.origin, x = other.origin, tile = Fixtures.tile
+        other.handle { _ in .bytes(tile, type: "image/png") }
+        server.handle { request in
+            func source(_ tiles: String) -> [String: Any] { ["type": "raster", "tileSize": 256, "tiles": [tiles]] }
+            let path = request.path
+            if path == "/plain.json" { return .json(["version": 8, "sources": [String: Any](), "layers": [Any]()]) }
+            guard request.tilesetToken == secret else { return .notFound }
+            switch path {
+            case "/tiles/services/7/style.json":
+                return .json(["version": 8, "sources": [
+                    "own": source(o + "/tiles/services/7/{z}/{x}/{y}.png"),
+                    "hop": source(o + "/tiles/services/7/hop/{z}/{x}/{y}.png"),
+                    "far": source(x + "/tiles/services/7/{z}/{x}/{y}.png"),
+                ], "layers": ["own", "hop", "far"].map { ["id": $0, "type": "raster", "source": $0] }])
+            case "/tiles/services/7/tiles.json":
+                return .json(["tiles": [o + "/tiles/services/7/{z}/{x}/{y}.png"]])
+            case let p where p.hasPrefix("/tiles/services/7/hop/"):
+                return .redirect(x + p)
+            default:
+                return .bytes(tile, type: "image/png")
+            }
+        }
+        return server
+    }
+
+    private func privateMap(_ server: TestServer, token: String) throws -> TileDriveMapView {
+        let client = server.client(token: nil)
+        try client.setTilesetToken(token, for: "7")
+        let map = TileDriveMapView(client: client, frame: Self.frame)
+        window.addSubview(map)
+        map.layoutIfNeeded()
+        map.moveCamera(latitude: 45, longitude: -75, zoom: 5, animated: false)
+        maps.append(map)
+        return map
+    }
+
+    func testPrivateTilesetLoadsAndKeepsItsToken() async throws {
+        let other = try TestServer()
+        let server = try privateServer(other: other, secret: "map-secret-7")
+        defer { server.stop(); other.stop() }
+        let map = try privateMap(server, token: "map-secret-7")
+        map.loadTileset(id: "7")
+        try await ready(map)
+        try await waitFor("tiles") {
+            server.requests(prefix: "/tiles/services/7/").contains { !$0.path.contains("/hop/") && MapFailure.coordinates($0.path) != nil }
+                && !other.requests(prefix: "/tiles/services/7/hop/").isEmpty
+                && other.requests.contains { !$0.path.contains("/hop/") }
+        }
+        XCTAssertTrue(server.requests.allSatisfy { $0.tilesetToken == "map-secret-7" })
+        XCTAssertTrue(other.requests.allSatisfy { $0.tilesetToken == nil })
+        let added = await overlay(map, "7")
+        XCTAssertEqual(try added.get(), "overlay-raster")
+    }
+
+    func testWrongTilesetTokenIsReported() async throws {
+        let other = try TestServer()
+        let server = try privateServer(other: other, secret: "map-secret-7")
+        defer { server.stop(); other.stop() }
+        let map = try privateMap(server, token: "wrong-map-secret")
+        var errors: [TileDriveError] = []
+        var tiles: [TileLoadError] = []
+        map.onError = { if let error = $0 as? TileDriveError { errors.append(error) } }
+        map.onTileError = { tiles.append($0) }
+        map.loadTileset(id: "7")
+        try await waitFor("style error") { !errors.isEmpty }
+        XCTAssertEqual(errors.first?.kind, .notFound)
+        map.loadStyle(url: try XCTUnwrap(URL(string: server.origin + "/plain.json")))
+        try await ready(map)
+        map.addVectorTileset(identifier: "mine", tilesetId: "7", sourceLayer: "pts")
+        try await waitFor("source error") { !tiles.isEmpty }
+        XCTAssertEqual(tiles.first?.status, 404)
+        XCTAssertFalse(tiles.contains { $0.message.contains("wrong-map-secret") })
+    }
 }
 #endif

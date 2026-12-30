@@ -109,6 +109,8 @@ struct MapFailure: Sendable {
     let request: URL
     let status: Int?
     let reason: String?
+    /// The request carried a private tileset token.
+    var isPrivate = false
 
     var url: String { Redaction.redact(request.absoluteString) }
 
@@ -123,9 +125,10 @@ struct MapFailure: Sendable {
 
     /// The tile error to report, or nil for failures MapLibre treats as expected.
     var tileError: TileLoadError? {
-        guard status != 404 else { return nil }
         let path = request.path
         let tile = Self.coordinates(path)
+        // TileDrive answers 404 when a private tileset's access token is wrong.
+        if status == 404, tile != nil || !isPrivate { return nil }
         if tile == nil, ["/fonts/", "/glyphs/", "/sprites/"].contains(where: { path.contains($0) }) { return nil }
         return TileLoadError(message: message(tile == nil ? "Tile source" : "Tile"), status: status, url: url,
                              z: tile?.z, x: tile?.x, y: tile?.y)

@@ -1,17 +1,17 @@
 # TileDrive iOS SDK
 
-Official iOS SDK for TileDrive Cloud and self-hosted TileDrive installations. Version 0.1.1.
+Official iOS SDK for TileDrive Cloud and self-hosted TileDrive installations. Version 0.2.0.
 
 Map rendering uses [MapLibre Native for iOS](https://github.com/maplibre/maplibre-native). This SDK does not include a proprietary renderer.
 
-The SDK is licensed under the MIT License. See [LICENSE](LICENSE). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+The SDK is licensed under the MIT License. See [LICENSE](LICENSE). Changes are listed in [CHANGELOG.md](CHANGELOG.md). See [MIGRATION.md](MIGRATION.md) when upgrading.
 
 ## Install
 
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/tiledrive/tiledrive-ios.git", from: "0.1.1")
+.package(url: "https://github.com/tiledrive/tiledrive-ios.git", from: "0.2.0")
 ```
 
 ```swift
@@ -41,7 +41,25 @@ The token needs `services:read` for Location APIs. Restrict tokens used in a mob
 - A redirect to another origin drops the token for the rest of that request.
 - Printing a configuration or client hides the token. Error messages and SDK log output have API tokens and signed delivery tokens removed.
 - If a server embeds the API token itself in a URL, the SDK removes it and authenticates that URL when it is requested through the SDK.
-- The same rules apply to a custom `URLSession`. Do not put an `Authorization` header in its `httpAdditionalHeaders`.
+- The same rules apply to a custom `URLSession`. Do not put an `Authorization` or `X-Spatial-Token` header in its `httpAdditionalHeaders`, because that session sends those headers to every host.
+
+### Private tilesets
+
+A private tileset has its own access token, which TileDrive returns once as `access_token` when the tileset is published or its token is rotated. An API token alone does not open a private tileset. Give the access token to the client before you load the tileset:
+
+```swift
+try client.setTilesetToken(accessToken, for: "42")
+map.loadTileset(id: "42")
+
+client.removeTilesetToken(for: "42") // Stops sending it.
+```
+
+- The token works with `loadTileset`, `addVectorTileset`, `addRasterTileset`, `enableTerrain`, `enableStyleTerrain`, and URLs wrapped with `authenticatedURL(_:)`. `tilesetTileJSON(id:)` and `tilesetStyleJSON(id:)` also work without an API token.
+- The SDK sends it in the `X-Spatial-Token` header, only to the tile, raster, and OGC routes of that tileset on the origin of `url`. Other hosts and cross-origin redirects never receive it.
+- Signed delivery URLs, such as those in public maps, are sent without it and keep renewing as usual. You can add a private tileset on top of a public map.
+- The SDK keeps the token in memory and removes it from error messages. Only that client and its maps use it. Store it in the Keychain if your app needs it again.
+- Calling `setTilesetToken` again replaces the token. It throws `TileDriveError` when the ID is not a number or the token is empty or invalid.
+- TileDrive answers HTTP 404 when the token is missing or wrong, so a rejected token appears as a `.notFound` error. `onTileError` reports this for the description of a private tileset.
 
 ### Signed delivery URLs
 
@@ -78,7 +96,25 @@ map.moveCamera(latitude: 49.6116, longitude: 6.1319, zoom: 12)
 
 ### Credentials per map
 
-Each `TileDriveMapView` authenticates only its own requests. Load styles with the methods above or with `loadStyle(url:)` and `loadStyle(json:)`, because assigning `styleURL` directly bypasses authentication and renewal. Read the requested URL from `loadedStyleURL`. For sources you add yourself, wrap the URL with `authenticatedURL(_:)`. A map view takes over the shared `MLNNetworkConfiguration` delegate.
+Each `TileDriveMapView` authenticates only its own requests. Load styles with the methods above or with `loadStyle(url:)` and `loadStyle(json:)`. Read the requested URL from `loadedStyleURL`. For sources you add yourself, wrap the URL with `authenticatedURL(_:)`.
+
+### Assigning `styleURL` directly
+
+`TileDriveMapView` inherits `styleURL` and `styleJSON` from `MLNMapView`. Setting either one directly hands the style to MapLibre without passing through the SDK:
+
+- Requests carry no API token or private tileset token, so styles and tiles that require one fail to load.
+- Signed delivery URLs are not renewed, and their tokens can reach MapLibre logs and the map cache.
+- `onError` and `onTileError` do not report network failures for that style. The saved camera is not applied, and `enableStyleTerrain` cannot see the style's terrain.
+- `loadedStyleURL` keeps its earlier value. After a load through the SDK, reading `styleURL` returns an internal per-map URL, so use `loadedStyleURL`.
+
+### Shared network delegate
+
+Creating a `TileDriveMapView` sets the delegate of the shared `MLNNetworkConfiguration`, whether or not the client has an API token. MapLibre has one such delegate per process, and it stays in place after the map views are released.
+
+- The SDK replaces any delegate your app set earlier. That delegate's `willSendRequest`, `didReceiveResponse`, and session methods are no longer called, including for plain `MLNMapView` instances.
+- All MapLibre requests then use one session that the SDK builds from `MLNNetworkConfiguration.sessionConfiguration` on first use. Set that configuration before the first map loads, because later changes are ignored. The session has no `URLCache`.
+- If your app replaces the delegate later, TileDrive maps stop loading until the next `loadStyle(url:)` call restores it.
+- The `delegate` of an individual `MLNMapView` is unaffected.
 
 ### Tilesets
 

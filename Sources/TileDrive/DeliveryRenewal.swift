@@ -13,6 +13,7 @@ enum Redaction {
             (#"\bsct_[0-9A-Za-z_-]+"#, mask),
             (#"((?:^|[?&;(\s"']|&amp;|\\u0026|%26|%3F)(?:delivery|key|token|access_token|api_key|apikey)(?:=|%3D))[^&\s"'<>\\)#]+"#, "$1" + mask),
             (#"(\bBearer\s+)[^\s"'<>]+"#, "$1" + mask),
+            (#"(\bX-Spatial-Token["']?\s*[:=]\s*["']?)[^\s"'<>,;]+"#, "$1" + mask),
         ]
         return patterns.compactMap { pattern, template in
             (try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])).map { ($0, template) }

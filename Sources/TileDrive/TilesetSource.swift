@@ -85,11 +85,26 @@ struct TilesetResolver: Sendable {
         do { return try await work() } catch let error as TileDriveError { throw client.transport.auth.redact(error) }
     }
 
-    private static func refused(_ error: TileDriveError) -> Bool {
+    static func refused(_ error: TileDriveError) -> Bool {
         error.status.map { [401, 403, 404].contains($0) } ?? false
     }
 
+    /// TileJSON of a private tileset, read from its delivery routes.
+    func privateTileJSON(_ id: String) async throws -> [String: Any] {
+        do {
+            return try await client.getJSON(path: "/tiles/services/\(id)/tiles.json")
+        } catch let error as TileDriveError where error.status == 404 {
+            // Cloud Optimized GeoTIFF tilesets serve TileJSON from the raster route only.
+            do {
+                return try await client.getJSON(path: "/raster/s/\(id)/WebMercatorQuad/tilejson.json")
+            } catch let missing as TileDriveError where Self.refused(missing) {
+                throw error
+            }
+        }
+    }
+
     private func resolve(_ id: String, terrainOnly: Bool) async throws -> TilesetSource {
+        if client.hasTilesetToken(id) { return try fromTileJSON(id, try await privateTileJSON(id)) }
         var refusal: TileDriveError?
         if client.hasApiKey {
             var tileJSON: [String: Any]?

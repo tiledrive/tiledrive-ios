@@ -7,10 +7,13 @@ struct OriginScopedAuth: Sendable, CustomStringConvertible, CustomReflectable {
     let trusted: Origin?
     private let token: String?
     let embedded: EmbeddedToken?
+    /// Access tokens of private tilesets. They follow the same origin rules as the API token.
+    let tilesetTokens: TilesetTokens
 
     init(origin: URL, apiKey: String?) {
         let trusted = Origin(origin)
         self.trusted = trusted
+        tilesetTokens = TilesetTokens(origin: origin)
         if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             token = apiKey
             Redaction.register(apiKey)
@@ -29,6 +32,20 @@ struct OriginScopedAuth: Sendable, CustomStringConvertible, CustomReflectable {
     }
 
     func authorizes(_ url: URL?) -> Bool { isEnabled && isTrusted(url) }
+
+    /// The private tileset token for `url`, or nil when `url` must not carry one.
+    func tilesetToken(for url: URL?) -> String? {
+        guard let url, !tilesetTokens.isEmpty, isTrusted(url) else { return nil }
+        return tilesetTokens.token(for: url)
+    }
+
+    /// Adds the private tileset token for the request's URL. Returns true when one was added.
+    @discardableResult
+    func authorizeTileset(_ request: inout URLRequest) -> Bool {
+        guard let token = tilesetToken(for: request.url) else { return false }
+        request.setValue(token, forHTTPHeaderField: TilesetTokens.headerName)
+        return true
+    }
 
     /// Adds the token. Returns true when it was also added to the query.
     @discardableResult
@@ -67,11 +84,21 @@ final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable
     private var active: Bool
     private var stayed = true
     private let forceKey: Bool
+    private let tilesets: Bool
+    private let supplied: String?
+    private let callerAuthorized: Bool
 
-    init(auth: OriginScopedAuth, active: Bool, forceKey: Bool = false) {
+    /// `tilesets` lets each hop carry the private tileset token of its own URL.
+    /// `supplied` is a tileset token the caller set. `callerAuthorized` keeps the
+    /// caller's own `Authorization` header.
+    init(auth: OriginScopedAuth, active: Bool, forceKey: Bool = false, tilesets: Bool = false,
+         supplied: String? = nil, callerAuthorized: Bool = false) {
         self.auth = auth
         self.active = active
         self.forceKey = forceKey
+        self.tilesets = tilesets
+        self.supplied = supplied
+        self.callerAuthorized = callerAuthorized
     }
 
     var isActive: Bool {
@@ -91,7 +118,18 @@ final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable
         if !auth.authorizes(next.url) { active = false }
         if !auth.isTrusted(next.url) { stayed = false }
         let keep = active
+        let home = stayed
         lock.unlock()
+        // URLSession forwards custom headers across redirects, so decide again on every hop.
+        next.setValue(nil, forHTTPHeaderField: TilesetTokens.headerName)
+        if home {
+            if let supplied {
+                next.setValue(supplied, forHTTPHeaderField: TilesetTokens.headerName)
+            } else if tilesets {
+                auth.authorizeTileset(&next)
+            }
+        }
+        if callerAuthorized { return next }
         next.setValue(nil, forHTTPHeaderField: OriginScopedAuth.headerName)
         if let url = next.url { next.url = auth.withoutToken(url) }
         if keep { auth.authorize(&next, forceKey: forceKey) }
@@ -203,21 +241,26 @@ final class Transport: @unchecked Sendable {
         if let timeout { request.timeoutInterval = timeout }
         let callerAuthorized = request.value(forHTTPHeaderField: OriginScopedAuth.headerName) != nil
         let active = authenticate && !callerAuthorized && auth.authorizes(request.url)
+        let tilesets = authenticate && !callerAuthorized && auth.isTrusted(request.url) && !auth.tilesetTokens.isEmpty
         guard active, let embedded = auth.embedded, let url = request.url else {
-            let reply = try await perform(request, active: false, callerAuthorized: callerAuthorized, forceKey: false).result
+            let reply = try await perform(request, active: false, callerAuthorized: callerAuthorized,
+                                          forceKey: false, tilesets: tilesets).result
             if learn, !callerAuthorized, let url = request.url, reply.onOrigin { observe(reply, from: url, method: request.httpMethod) }
             return reply
         }
         let clean = auth.withoutToken(url)
         request.url = clean
-        var outcome = try await perform(request, active: true, callerAuthorized: false, forceKey: false)
+        var outcome = try await perform(request, active: true, callerAuthorized: false, forceKey: false, tilesets: tilesets)
 
         let method = request.httpMethod ?? "GET"
         let status = outcome.result.response.statusCode
+        // A private tileset answers 404 to a wrong access token, and the API token would not help.
+        // HTTP 401 comes from Community tilesets, which do accept the API token.
+        let refused = status == 401 || (status == 404 && !outcome.usedTilesetToken)
         if let id = embedded.tileset(path: clean.path), method == "GET" || method == "HEAD",
-           !outcome.keyed, outcome.result.trusted, status == 401 || status == 404, !EmbeddedToken.hasCredential(clean) {
+           !outcome.keyed, outcome.result.trusted, refused, !EmbeddedToken.hasCredential(clean) {
             // Community tilesets on TileDrive Cloud accept the token only in the query.
-            outcome = try await perform(request, active: true, callerAuthorized: false, forceKey: true)
+            outcome = try await perform(request, active: true, callerAuthorized: false, forceKey: true, tilesets: tilesets)
             if (200..<300).contains(outcome.result.response.statusCode) { embedded.remember(id) }
         }
         var reply = outcome.result
@@ -242,14 +285,21 @@ final class Transport: @unchecked Sendable {
     }
 
     private func perform(
-        _ original: URLRequest, active: Bool, callerAuthorized: Bool, forceKey: Bool
-    ) async throws -> (result: Reply, keyed: Bool) {
+        _ original: URLRequest, active: Bool, callerAuthorized: Bool, forceKey: Bool, tilesets: Bool
+    ) async throws -> (result: Reply, keyed: Bool, usedTilesetToken: Bool) {
         var request = original
+        var supplied = request.value(forHTTPHeaderField: TilesetTokens.headerName)
+        if supplied != nil, !auth.isTrusted(request.url) {
+            request.setValue(nil, forHTTPHeaderField: TilesetTokens.headerName)
+            supplied = nil
+        }
+        let usedTilesetToken = tilesets && supplied == nil && auth.authorizeTileset(&request)
         let keyed = active ? auth.authorize(&request, forceKey: forceKey) : false
-        let guardian = RedirectGuard(auth: auth, active: active, forceKey: forceKey)
+        let guardian = RedirectGuard(auth: auth, active: active, forceKey: forceKey, tilesets: tilesets,
+                                     supplied: supplied, callerAuthorized: callerAuthorized)
         let data: Data
         let response: URLResponse
-        if callerAuthorized {
+        if callerAuthorized && supplied == nil {
             (data, response) = try await session.data(for: request)
         } else {
             (data, response) = try await session.data(for: request, delegate: guardian)
@@ -260,6 +310,6 @@ final class Transport: @unchecked Sendable {
         let trustedHost = auth.isTrusted(http.url)
         let reply = Reply(data: data, response: http, trusted: guardian.isActive && trustedHost,
                           onOrigin: guardian.stayedOnOrigin && trustedHost && auth.isTrusted(original.url))
-        return (reply, keyed)
+        return (reply, keyed, usedTilesetToken)
     }
 }
