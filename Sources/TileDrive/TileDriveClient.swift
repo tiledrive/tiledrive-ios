@@ -4,6 +4,7 @@ import Foundation
 ///
 /// The client is immutable and safe to share between tasks. It sends
 /// `config.apiKey` only to the origin (scheme, host, and port) of `config.url`.
+/// It also renews signed delivery URLs before they expire.
 /// The same policy applies when a custom `session` is supplied.
 public final class TileDriveClient: Sendable {
     public let config: TileDriveConfig

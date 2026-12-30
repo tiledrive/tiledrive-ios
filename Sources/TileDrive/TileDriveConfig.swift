@@ -7,7 +7,8 @@ import Foundation
 ///
 /// `apiKey` is sent only to the origin (scheme, host, and port) of `url`. It is
 /// not sent to other hosts, including a `basemapUrl` on a different origin, and
-/// it is not forwarded through cross-origin redirects.
+/// it is not forwarded through cross-origin redirects. Leave `apiKey` unset to
+/// load public published maps anonymously.
 public struct TileDriveConfig: Sendable {
     public var url: URL
     public var apiKey: String?
