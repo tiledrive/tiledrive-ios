@@ -230,7 +230,12 @@ final class DeliveryRenewalTests: XCTestCase {
         cloud.setDelay(0.3)
         let url = tileURL(first)
         let statuses = try await withThrowingTaskGroup(of: Int.self) { group -> [Int] in
-            for _ in 0..<12 { group.addTask { try await client.transport.send(URLRequest(url: url)).1.statusCode } }
+            for _ in 0..<12 {
+                group.addTask { () async throws -> Int in
+                    let (_, response) = try await client.transport.send(URLRequest(url: url))
+                    return response.statusCode
+                }
+            }
             var all: [Int] = []
             for try await status in group { all.append(status) }
             return all

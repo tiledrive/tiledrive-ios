@@ -94,7 +94,7 @@ public final class TileDriveMapView: MLNMapView {
             }
         }
         // Applies the saved camera before the delegate hears that the style loaded.
-        events.style = observe(\.style, options: [.new]) { [weak self] _, _ in
+        events.style = observe(\TileDriveMapView.style, options: [.new]) { [weak self] _, _ in
             guard Thread.isMainThread else { return }
             self?.styleArrived()
         }
@@ -320,7 +320,7 @@ public final class TileDriveMapView: MLNMapView {
                 }
                 let source = MLNRasterTileSource(
                     identifier: identifier,
-                    tileURLTemplates: found.tileSet.tiles.map(self.authenticatedURL),
+                    tileURLTemplates: found.tileSet.tiles.map { self.authenticatedURL($0) },
                     options: Self.options(for: found.tileSet, tileSize: found.tileSize))
                 self.install(source, layers: [MLNRasterStyleLayer(identifier: layerID, source: source)], in: current)
                 finish(.success(layerID))
@@ -577,7 +577,7 @@ public final class TileDriveMapView: MLNMapView {
         terrain = nil
         let dem = MLNRasterDEMSource(
             identifier: Self.terrainSourceIdentifier,
-            tileURLTemplates: source.tileSet.tiles.map(authenticatedURL),
+            tileURLTemplates: source.tileSet.tiles.map { authenticatedURL($0) },
             options: Self.options(for: source)
         )
         style.addSource(dem)
